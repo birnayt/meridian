@@ -56,7 +56,7 @@ def _macro_cauchy_grad(
             if r0_override is not None:
                 R0 = r0_override.clamp_min(1e-4)
             else:
-                step = 1 if M0 <= 96 else max(1, M0 // 96)
+                step = 1 if M0 <= 512 else max(1, M0 // 256)
                 R0 = pair_scale_tensor(r[::step, ::step], W_base[::step, ::step], floor=1e-6).clamp_min(1e-4)
         else:
             step = 1 if M0 <= 512 else max(1, M0 // 256)
