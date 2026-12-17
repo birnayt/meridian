@@ -1,4 +1,4 @@
-# Design Constants & Zero-Creep Architecture (v0.7.0)
+# Design Constants & Zero-Creep Architecture (v0.7.1)
 
 `MERIDIAN()` requires **zero dataset-specific tuning knobs**: every benchmark number in
 `README.md` comes from the same default call. Every conditional in `src/meridian/` is
@@ -36,13 +36,15 @@ numerical domain rule applied across all datasets, or an explicit user option (`
   kernel family `q_nu(r) = 1 / (1 + r^nu)` with `nu = 1 + w_2d`, `t_floor = 0.35 * (1 - w_2d)`,
   `lr_base = 0.15 + 0.35 * w_2d`, `att_mult = 1 - 0.5 * w_2d`, and `round(8 + 12 * w_2d)` steps,
   numerically matched across PyTorch, fused CUDA (2D/3D/nD, `<= 1e-3`), and compiled Numba CPU (`<= 5e-3`).
-- **Unified online placement & novelty (`ood.py`, `megascale.py`)**: One scale-invariant
-  perplexity-calibrated Weiszfeld solver and one reference-null rank novelty law run
-  identically from `N = 4` to `100M+`, with zero reference drift (`0.0`).
+- **Unified ray-free online placement & novelty (`ood.py`, `megascale.py`)**: One scale-invariant
+  perplexity-calibrated Cauchy Weiszfeld mode solver and one reference-null rank novelty law run
+  identically from `N = 4` to `100M+` with zero reference drift (`0.0`) and zero 1D shared-patch
+  ray displacement on connected queries (open-space fallback applies only to strictly edgeless
+  precomputed query rows).
 
-## Principal Fixed Dimensionless Constants (v0.7.0)
+## Principal Fixed Dimensionless Constants (v0.7.1)
 
-Every principal fixed dimensionless constant in `MERIDIAN v0.7.0` is documented below (numerical underflow guards such as `1e-12` / `1e-30` live directly in source):
+Every principal fixed dimensionless constant in `MERIDIAN v0.7.1` is documented below (numerical underflow guards such as `1e-12` / `1e-30` live directly in source):
 
 | Constant | Value | Role |
 |---|---:|---|

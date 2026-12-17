@@ -594,3 +594,42 @@ def test_cuda_cpu_lmc_and_out_of_box_cic_parity():
         z_gv = float(z_gpu2.item()) if isinstance(z_gpu2, torch.Tensor) else float(z_gpu2)
         assert abs(z_gv - z_cpu2) / z_cpu2 < 2e-3
         torch.testing.assert_close(g_gpu2.cpu(), g_cpu2, atol=1e-4, rtol=2e-2)
+
+
+def test_ood_cloud_no_1d_laser_ray_smear():
+    """v0.7.1 regression: OOD query clouds spanning support in (0, 1) must not smear into 1D rays."""
+    rng = np.random.default_rng(2027)
+    # Dense multi-cluster reference where interior patches have large global _shift_ref vectors
+    n_clusters = 16
+    centers = rng.normal(0.0, 4.0, size=(n_clusters, 20))
+    X_ref = np.vstack([c + 0.8 * rng.normal(size=(120, 20)) for c in centers]).astype(np.float32)
+
+    m = MERIDIAN(n_epochs=80, seed=42, device="cpu").fit(X_ref)
+    w_map = float(np.percentile(m.embedding_[:, 0], 99.5) - np.percentile(m.embedding_[:, 0], 0.5))
+
+    # Held-out OOD cloud bridging an interior cluster with smoothly varying distance (support in (0, 1))
+    direction = rng.normal(size=(1, 20)).astype(np.float32)
+    direction /= np.linalg.norm(direction)
+    scales = np.linspace(0.5, 4.5, 400, dtype=np.float32)[:, None]
+    X_ood = (centers[0] + scales * direction + 0.6 * rng.normal(size=(400, 20))).astype(np.float32)
+
+    out = m.transform_with_diagnostics(X_ood, compute_ift=False)
+    Y_ood = out["Y"]
+    assert np.isfinite(Y_ood).all()
+    # OOD novelty still separates the far tail cleanly from in-distribution queries
+    out_in = m.transform_with_diagnostics(X_ref[:200], compute_ift=False)
+    assert float(out["novelty"].mean()) > float(out_in["novelty"].mean()) + 1.0
+    assert float(out["in_dist_support"].min()) < 0.1
+
+    # Compare against zeroed _shift_ref: connected OOD placement must have zero 1D open-space ray displacement
+    shift_keep = m._shift_ref.clone()
+    m._shift_ref = torch.zeros_like(shift_keep)
+    m._dev_cache = None
+    Y_no_shift = m.transform(X_ood)
+    m._shift_ref = shift_keep
+    m._dev_cache = None
+    max_shift = float(np.linalg.norm(Y_ood - Y_no_shift, axis=1).max())
+    assert max_shift == 0.0, f"Unexpected open-space displacement: {max_shift:.4f}"
+    # Also verify directly that the OOD cloud did not stretch across the map into a ray
+    ood_span = float(np.linalg.norm(Y_ood - np.median(Y_ood, axis=0), axis=1).max())
+    assert ood_span / max(w_map, 1e-6) < 0.35, f"OOD cloud smeared across map: {ood_span / w_map:.3f}"

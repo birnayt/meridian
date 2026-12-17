@@ -881,7 +881,7 @@ class MERIDIAN:
         return_diagnostics: bool = True,
         chunk_size: int = 4096,
     ) -> dict[str, np.ndarray]:
-        """Zero-drift online projection, calibrated novelty and open-space placement of unsupported rows."""
+        """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
         from scipy import sparse
 
         if n_newton < 0 or chunk_size < 1:
@@ -968,8 +968,8 @@ class MERIDIAN:
         """Incrementally stream/append a new batch into the atlas.
 
         With ``freeze_reference=True`` (default), existing coordinates stay bit-for-bit
-        unchanged (zero reference drift) while the living search index, novelty calibration,
-        and open-space layout absorb the new batch. With ``freeze_reference=False``, old and
+        unchanged (zero reference drift) while the living search index and novelty calibration
+        absorb the new batch. With ``freeze_reference=False``, old and
         new points undergo warm-started Phase-B relaxation preserving global orientation.
         """
         from ._incremental import partial_fit_meridian
@@ -1030,5 +1030,3 @@ class MERIDIAN:
             self._ood_state = fit_ood_state(ids, dist)
             self._shift_ref = fit_open_space(self._Y_ref.to(dev), patch, len(macro)).cpu()
             self._patch_size = n / len(macro)
-            # A streaming fit from before v0.3 did not record the largest novelty among its
-            # rows: without that bar no later row is sent all the way to open space.

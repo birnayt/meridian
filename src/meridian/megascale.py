@@ -133,8 +133,7 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     if n_polish_epochs:
         y = refine(X_np, y, atlas._k_eff, n_polish_epochs, dev, atlas._x_mean, atlas._x_scale, metric=metric, w_iso=getattr(atlas, '_w_iso', 0.0))
         # Synchronize the frozen atlas coordinates with the post-refinement local
-        # chart frame so transform() queries inherit refined fine-scale geometry
-        # while keeping the discrete open-space rays (_shift_ref) consistent with y_proj.
+        # chart frame so transform() queries inherit refined fine-scale geometry.
         atlas._Y_ref = torch.from_numpy(y[atlas_idx].copy())
         atlas._dev_cache = None
     times.append(time.perf_counter())

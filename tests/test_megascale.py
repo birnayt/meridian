@@ -178,7 +178,7 @@ def test_routing_handles_ties_and_calibrates_with_the_query_search():
     torch.testing.assert_close(support, torch.ones_like(support))
 
 
-def test_unsupported_queries_land_beside_their_island_not_at_the_map_center():
+def test_unsupported_queries_stay_at_their_island_not_at_the_map_center():
     from meridian.ood import fit_ood_state, fit_open_space, place_queries_with_diagnostics
 
     g = torch.Generator().manual_seed(9)
@@ -190,19 +190,20 @@ def test_unsupported_queries_land_beside_their_island_not_at_the_map_center():
     calibrated = fit_ood_state(ii, dd)
     patch = (torch.arange(300) >= 150).long()
     shift = fit_open_space(y, patch, 2)
-    state = dict(X_ref=x, Y_ref=y, sigma_ref=torch.ones(len(x)), shift_ref=shift, patch_size=150.)
+    state = dict(X_ref=x, Y_ref=y, Z_ref=torch.zeros(2, 2), sigma_ref=torch.ones(len(x)), shift_ref=shift, patch_size=150.)
     q = 20 * torch.randn(32, 6, generator=g)
     d, nn = torch.cdist(q, x[:150]).topk(15, largest=False)
     result = place_queries_with_diagnostics(q, nn, d, state, calibrated, 1., 1.,
-                                             return_diagnostics=False)
-    # Far queries whose neighbours all sit in the left island are moved as one
-    # group into the open space next to it: clear of every fitted point, yet
-    # nowhere near the map center or the other island.
+                                             return_diagnostics=True)
+    # Far queries whose neighbours all sit in the left island stay compactly anchored
+    # at that island (never dragged to the map center, the other island, or smeared
+    # along a 1D open-space ray), while diagnostics strictly flag them as unsupported.
     out = result['Y']
     assert torch.isfinite(out).all()
     assert (out[:, 0] < -10.).all()
-    assert torch.cdist(out, y).min() > 0.5
     assert out.std(0).max() < 1.0
+    assert float(result['in_dist_support'].max()) < 0.05
+    assert float(result['novelty'].min()) > 2.0
 
 
 def test_choose_atlas_is_bit_deterministic():

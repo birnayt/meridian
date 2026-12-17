@@ -103,14 +103,12 @@ def score_ood(
 
 
 def fit_open_space(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int, grid: int = 256) -> torch.Tensor:
-    """For every reference row, the move that takes its patch to the nearest open space.
+    """For every reference row, an open-space offset outside the fitted point cloud.
 
     The fitted map is rasterized; a Euclidean distance transform gives each empty cell its
-    clearance from the nearest fitted point. A patch whose rows lie within radius r of its
-    center (median) is sent to the closest cell whose clearance is at least 2 r, so that a
-    novel query placed near that patch lands beside the island it resembles, one radius
-    clear of it, instead of on top of it. Rows of one patch share one move: a group of new
-    points keeps its shape and no point is dragged along a ray of its own.
+    clearance from the nearest fitted point. Used as the open-space fallback for strictly
+    edgeless precomputed query rows (zero graph neighbors) and preserved for legacy
+    checkpoint compatibility.
     """
     if Y_ref.shape[1] != 2:
         from ._nd import fit_open_space_nd
@@ -226,11 +224,13 @@ def place_queries_with_diagnostics(
 ) -> dict[str, torch.Tensor]:
     """Project independent queries without changing any reference coordinates.
 
-    Optimize a robust local mode first. An unsupported query then takes the
-    move of the reference patches it sits among towards their nearest open
-    space, in proportion to its lack of support; never a blend with the
-    center of the map. Macro distortion and local sensitivity are
-    observations, not inputs to the placement rule.
+    Each connected query is placed at the scale-invariant, perplexity-calibrated
+    Cauchy Weiszfeld local mode of its coherent k nearest reference neighbors,
+    preserving local 2D/3D neighborhood geometry without displacing OOD clouds
+    along shared 1D patch rays. Only strictly edgeless precomputed query rows
+    (zero graph neighbors) fall back to an open-space site outside the reference
+    cloud. Novelty, in-distribution support, macro distortion, and local
+    sensitivity are returned as diagnostics without distorting map coordinates.
     """
     if n_newton < 0 or chunk_size < 1:
         raise ValueError("Expected nonnegative n_newton and positive chunk_size")
@@ -293,23 +293,13 @@ def place_queries_with_diagnostics(
             y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
         delta = y[:, None] - nbr
         d2 = delta.square().sum(2)
-        move = (coherent[:, :, None] * dev_state["shift_ref"][idx]).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
-        w = coherent / (1.0 + d2 / h2[:, None])
-        radius = ((w * d2).sum(1) / w.sum(1).clamp_min(1.e-12)).sqrt()
-
-        # Unified reference-null novelty displacement law (identical across all dataset sizes)
-        unsupported = 1.0 - support
         if v_sl is not None:
             d_fin = torch.where(v_sl, d, torch.full_like(d, float("inf")))
-            near, which = d_fin.min(dim=1)
+            near = d_fin.min(dim=1).values
             near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
         else:
-            near, which = d.min(dim=1)
-        novel = unsupported.pow(max(dev_state["patch_size"] / k, 1.0))
-        spacing = ood_dev_state["d_near"][idx.gather(1, which[:, None]).flatten()]
-        novel = novel * torch.where(near < spacing, near / spacing.clamp_min(1.e-30), torch.ones_like(near))
-        local = (2.0 * radius / move.norm(dim=1).clamp_min(1.e-12)).clamp_max(1.0)
-        y_placed = y + (novel + (unsupported - novel).clamp_min(0.0) * local)[:, None] * move
+            near = d.min(dim=1).values
+        y_placed = y
 
         if empty_q is not None and bool(empty_q.any()):
             open_sites = dev_state["Y_ref"] + dev_state["shift_ref"]

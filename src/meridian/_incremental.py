@@ -259,7 +259,7 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
     X_new_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
     M = len(X_new_norm)
 
-    # 1. Initial projection onto current reference (places novel populations toward open space)
+    # 1. Initial local-mode projection onto current reference
     diag_out = model.transform_with_diagnostics(X_new, compute_ift=False, return_diagnostics=True)
     Y_new = diag_out["Y"].astype(np.float32, copy=False)
     nov_batch = diag_out["novelty"]

@@ -39,6 +39,10 @@ One single default `MERIDIAN()` with **zero dataset-specific tuning knobs** and 
 
 ![MERIDIAN v0.7.0 zero-subsampling 2D embedding showcase](docs/meridian-v070-embeddings.png)
 
+## What Is New in v0.7.1
+
+- **Ray-free `transform()` and megascale projection (`ood.py`, `megascale.py`):** Removed the map-scale 1D patch open-space displacement (`_shift_ref`) applied to connected queries during `place_queries_with_diagnostics()`, which smeared held-out biological species and rare megascale cells whose support spanned `(0, 1)` into straight-line 1D rays across crowded atlases. Connected queries now stay strictly on their scale-invariant Cauchy Weiszfeld local mode (`0.0` open-space ray displacement, `0.0` reference drift; fully novel connected queries sit at their nearest local neighborhood mode and are separated via the diagnostic scores rather than geometric displacement). `transform_with_diagnostics()` keeps bit-identical `novelty`, `in_dist_support`, `jacobian_norm`, and `crowding_anisotropy`, and preserves the same `distortion_kl` definition evaluated at the placed coordinates (while strictly edgeless precomputed query rows retain their open-space fallback).
+
 ## What Is New in v0.7.0
 
 **v0.7.0** resolves the heavy-tailed FFT bounding-box collapse observed on z-scored datasets in `v0.6.0` and introduces a unified, scale-invariant multi-scale landmark and patch-centroid metric coupling while maintaining zero benchmark-sculpted branch creep:
@@ -143,7 +147,7 @@ loaded = MERIDIAN.load("atlas.meridian")
   author  = {Tarashansky, Alexander},
   title   = {{MERIDIAN}: Multi-Scale Particle-Mesh Manifold Embedding},
   year    = {2026},
-  version = {0.7.0},
+  version = {0.7.1},
   url     = {https://github.com/openevidence/meridian}
 }
 ```
