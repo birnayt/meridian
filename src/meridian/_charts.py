@@ -105,15 +105,22 @@ def _graph(x, k, w_iso=0.0, *, out_dim: int | None = None, return_w_iso: bool = 
     if bool((w_vec >= 0.9999).all().item()):
         return (idx, w_soft, w_vec) if return_w_iso else (idx, w_soft)
     target_s = math.log2(max(k, 2))
+    log_target = math.log(target_s)
     d_max = d_shift[:, :, -1:].clamp_min(1e-24)
-    lo = (d_max * 1e-12).clamp_min(1e-30)
-    hi = d_max * 8.0
-    for _ in range(12):
-        mid = 0.5 * (lo + hi)
-        val = torch.exp(-d_shift / mid).sum(dim=2, keepdim=True)
-        lo = torch.where(val < target_s, mid, lo)
-        hi = torch.where(val >= target_s, mid, hi)
-    w_raw = torch.exp(-d_shift / (0.5 * (lo + hi)).clamp_min(1e-30))
+    # 6-step log-space Newton on log(sum_j exp(-d_j / sigma)) = log(target_s);
+    # eliminates the 1.95e-3 * d_max floor of 12-step linear bisection on sharp subclusters.
+    log_lo = torch.log((d_max * 1e-12).clamp_min(1e-30))
+    log_hi = torch.log(d_max * 8.0)
+    log_sig = torch.log(d_shift.mean(dim=2, keepdim=True).clamp_min(1e-30)).clamp(log_lo, log_hi)
+    for _ in range(6):
+        z = d_shift * torch.exp(-log_sig)
+        e = torch.exp(-z)
+        f = e.sum(dim=2, keepdim=True).clamp_min(1e-12)
+        err = log_target - torch.log(f)
+        fp = (e * z).sum(dim=2, keepdim=True) / f
+        step = (err / fp.clamp_min(1e-4)).clamp(-3.0, 3.0)
+        log_sig = (log_sig + step).clamp(log_lo, log_hi)
+    w_raw = torch.exp(-d_shift * torch.exp(-log_sig))
     w_fuzzy = w_raw / w_raw.sum(dim=2, keepdim=True).clamp_min(1e-12)
     wc = w_vec[:, None, None]
     weights = (1.0 - wc) * w_fuzzy + wc * w_soft

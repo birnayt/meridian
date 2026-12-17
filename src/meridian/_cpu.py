@@ -814,7 +814,7 @@ class Mesh:
         self.grid = y.new_zeros((2*size, 2*size))
         _mass_grid(*self.points, self.grid.numpy(), self.drop_outside)
 
-    def repulsion(self, h, core, beta):
+    def repulsion(self, h, core, beta, box_cache=None):
         """Return the linear convolution on the unpadded square only.
 
         Differences of two occupied cells never reach ±g. The force can
@@ -826,23 +826,55 @@ class Mesh:
 
         g = len(self.grid) // 2
         workers = min(torch.get_num_threads(), get_num_threads())
-        potential, force = _compute(_kernel_quadrant, g, np.float32(h), core)
-        potential = fft.dctn(potential, type=1, workers=workers, overwrite_x=True)
-        force = fft.dct(force, type=1, axis=1, workers=workers, overwrite_x=True)
-        force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
+        ckey = (g, float(h), bool(core))
+        cached = None if box_cache is None else box_cache.get("_cpu_ker")
+        if cached is not None and cached[0] == ckey:
+            potential, force = cached[1], cached[2]
+        else:
+            potential, force = _compute(_kernel_quadrant, g, np.float32(h), core)
+            potential = fft.dctn(potential, type=1, workers=workers, overwrite_x=True)
+            force = fft.dct(force, type=1, axis=1, workers=workers, overwrite_x=True)
+            force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
+            if box_cache is not None:
+                box_cache["_cpu_ker"] = (ckey, potential, force)
         density = torch.fft.rfft2(self.grid).numpy()
         spectra, energy = _compute(_multiply_fields, density, potential, force)
-        total = max(float(energy.sum() / self.grid.numel()), 1e-6)
+        y_np, orig_np, inv_h_f, m_np = self.points
+        if self.drop_outside:
+            top = float(g) - 1.0001
+            ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
+            uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
+            ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top)
+            m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+        else:
+            m2_in = float(np.sum((m_np.astype(np.float64)) ** 2))
+        h2_f = float(h) * float(h)
+        s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h2_f) + (1.0 / 9.0) / (1.0 + 2.0 * h2_f)
+        total = max(float(energy.sum() / self.grid.numel()) - s_cic * m2_in, 1e-6)
         fields = fft.ifft(spectra, axis=1, workers=workers, overwrite_x=True)[:, :g]
         fx, fy = fft.irfft(fields, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
         force = _compute(_field_at_points, *self.points, fx, fy, self.drop_outside)
         return torch.from_numpy(force).mul_(-4 * beta / total), total
 
-    def gather(self, potential, fx, fy, beta):
+    def gather(self, potential, fx, fy, beta, subtract_cauchy_self: bool = False):
         # Scatter and interpolation are transposes, so sum_i m_i * phi_i
         # equals the dot product of the mass and potential grids.
         g = len(potential)
-        total = max(float((self.grid[:g, :g] * potential).sum()), 1e-6)
+        raw = float((self.grid[:g, :g] * potential).sum())
+        if subtract_cauchy_self:
+            y_np, orig_np, inv_h_f, m_np = self.points
+            h_f = 1.0 / max(float(inv_h_f), 1e-12)
+            if self.drop_outside:
+                top = float(g) - 1.0001
+                ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
+                uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
+                ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top)
+                m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+            else:
+                m2_in = float(np.sum((m_np.astype(np.float64)) ** 2))
+            s_cic = (4.0 / 9.0) + (4.0 / 9.0) / (1.0 + h_f * h_f) + (1.0 / 9.0) / (1.0 + 2.0 * h_f * h_f)
+            raw -= s_cic * m2_in
+        total = max(raw, 1e-6)
         force = _compute(_field_at_points, *self.points, fx.numpy(), fy.numpy(), self.drop_outside)
         return torch.from_numpy(force).mul_(-4 * beta / total), total
 
@@ -1134,19 +1166,26 @@ class Mesh3D:
         self.grid = np.zeros((size, size, size), dtype=np.float32)
         _mass_grid_3d(*self.points, self.grid, bool(drop_outside))
 
-    def repulsion(self, h, core, beta):
+    def repulsion(self, h, core, beta, box_cache=None):
         from scipy import fft
 
         g = self.size
         g2 = 2 * g
         workers = min(torch.get_num_threads(), get_num_threads())
 
-        # Octant kernel transforms (1/8 volume of full padded 3D grid)
-        potential, force = _compute(_kernel_octant_3d, g, np.float32(h), core)
-        potential = fft.dctn(potential, type=1, workers=workers, overwrite_x=True)
-        force = fft.dct(force, type=1, axis=2, workers=workers, overwrite_x=True)
-        force = fft.dct(force, type=1, axis=1, workers=workers, overwrite_x=True)
-        force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
+        # Octant kernel transforms (1/8 volume of full padded 3D grid), cached across non-refresh epochs
+        ckey3 = (g, float(h), bool(core))
+        cached3 = None if box_cache is None else box_cache.get("_cpu_ker3")
+        if cached3 is not None and cached3[0] == ckey3:
+            potential, force = cached3[1], cached3[2]
+        else:
+            potential, force = _compute(_kernel_octant_3d, g, np.float32(h), core)
+            potential = fft.dctn(potential, type=1, workers=workers, overwrite_x=True)
+            force = fft.dct(force, type=1, axis=2, workers=workers, overwrite_x=True)
+            force = fft.dct(force, type=1, axis=1, workers=workers, overwrite_x=True)
+            force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
+            if box_cache is not None:
+                box_cache["_cpu_ker3"] = (ckey3, potential, force)
 
         pad_t, dens_t, spec_np, f_xyz = _mesh3d_buffers(g)
         pad_t.zero_()
@@ -1154,11 +1193,21 @@ class Mesh3D:
         torch.fft.rfftn(pad_t, out=dens_t)
         dens_np = dens_t.numpy()
 
+        y_np, orig_np, inv_h_f, m_np = self.points
+        top = float(g) - 1.0001
+        ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
+        uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
+        uz = (y_np[:, 2] - orig_np[2]) * float(inv_h_f)
+        ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top) & (uz >= 0.0) & (uz <= top)
+        m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+        h2_f = float(h) * float(h)
+        s_cic3 = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_f) + (6.0 / 27.0) / (1.0 + 2.0 * h2_f) + (1.0 / 27.0) / (1.0 + 3.0 * h2_f)
+
         total = 1e-6
         for ax in (0, 1, 2):
             energy = _compute(_multiply_axis_and_energy_3d, dens_np, potential, force, ax, spec_np)
             if ax == 0:
-                total = max(float(energy.sum() / float(g2 * g2 * g2)), 1e-6)
+                total = max(float(energy.sum() / float(g2 * g2 * g2)) - s_cic3 * m2_in, 1e-6)
             a = fft.ifft(spec_np, axis=0, workers=workers, overwrite_x=True)[:g]
             b = fft.ifft(a, axis=1, workers=workers, overwrite_x=True)[:, :g]
             f_xyz[ax] = fft.irfft(b, n=g2, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
@@ -1166,8 +1215,21 @@ class Mesh3D:
         f_pts = _compute(_field_at_points_3d, *self.points, f_xyz[0], f_xyz[1], f_xyz[2])
         return torch.from_numpy(f_pts).mul_(-4.0 * beta / total), total
 
-    def gather(self, potential, fx, fy, fz, beta):
-        total = max(float((self.grid * potential.numpy()).sum()), 1e-6)
+    def gather(self, potential, fx, fy, fz, beta, subtract_cauchy_self: bool = False):
+        raw = float((self.grid * potential.numpy()).sum())
+        if subtract_cauchy_self:
+            y_np, orig_np, inv_h_f, m_np = self.points
+            h_f = 1.0 / max(float(inv_h_f), 1e-12)
+            top = float(self.size) - 1.0001
+            ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
+            uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
+            uz = (y_np[:, 2] - orig_np[2]) * float(inv_h_f)
+            ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top) & (uz >= 0.0) & (uz <= top)
+            m2_in = float(np.sum((m_np[ok].astype(np.float64)) ** 2))
+            h2_f = h_f * h_f
+            s_cic3 = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_f) + (6.0 / 27.0) / (1.0 + 2.0 * h2_f) + (1.0 / 27.0) / (1.0 + 3.0 * h2_f)
+            raw -= s_cic3 * m2_in
+        total = max(raw, 1e-6)
         f_pts = _compute(_field_at_points_3d, *self.points, fx.numpy(), fy.numpy(), fz.numpy())
         return torch.from_numpy(f_pts).mul_(-4.0 * beta / total), total
 

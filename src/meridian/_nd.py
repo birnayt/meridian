@@ -157,13 +157,14 @@ def _fft_cauchy_repulsion_3d_impl(
     G2 = 2 * G
 
     with torch.no_grad():
-        if exact_small and dev.type == "cuda" and not return_grid and not core and mass_pt is None and N <= 2048:
+        if exact_small and dev.type == "cuda" and not return_grid and not core and N <= 2048:
             yn = (Y * Y).sum(dim=1)
             r2 = (yn.unsqueeze(1) + yn.unsqueeze(0) - 2.0 * (Y @ Y.T)).clamp_min_(0.0)
             K = 1.0 / (1.0 + r2)
             K.fill_diagonal_(0.0)
-            z_t = K.sum().clamp_min(1e-12)
-            dK = K * K
+            Kw = K * (mass_pt.unsqueeze(1) * mass_pt.unsqueeze(0)) if mass_pt is not None else K
+            z_t = Kw.sum().clamp_min(1e-12)
+            dK = K * Kw
             F = dK.sum(dim=1, keepdim=True) * Y - (dK @ Y)
             scale_t = (-4.0 * beta_rep) / z_t
             return F * scale_t, z_t, 0.0, None
@@ -178,12 +179,19 @@ def _fft_cauchy_repulsion_3d_impl(
                 width_t = (span + 2.0 * pad).max()
                 h = width_t / float(G - 1)
                 inv_h = (float(G - 1) / width_t).contiguous()
+                h_changed = True
                 if box_cache is not None:
-                    box_cache["origin"] = origin
-                    box_cache["h"] = h
-                    box_cache["inv_h"] = inv_h
+                    if "origin" in box_cache and box_cache["origin"].shape == origin.shape:
+                        box_cache["origin"].copy_(origin); origin = box_cache["origin"]
+                        box_cache["h"].copy_(h); h = box_cache["h"]
+                        box_cache["inv_h"].copy_(inv_h); inv_h = box_cache["inv_h"]
+                    else:
+                        box_cache["origin"] = origin
+                        box_cache["h"] = h
+                        box_cache["inv_h"] = inv_h
                     box_cache["G"] = G
             elif box_cache.get("G") != G:
+                h_changed = True
                 origin = box_cache["origin"]
                 width_t = box_cache["h"] * float(box_cache["G"] - 1)
                 h = width_t / float(G - 1)
@@ -192,6 +200,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 box_cache["inv_h"] = inv_h
                 box_cache["G"] = G
             else:
+                h_changed = False
                 origin = box_cache["origin"]
                 h = box_cache["h"]
                 inv_h = box_cache["inv_h"]
@@ -199,7 +208,13 @@ def _fft_cauchy_repulsion_3d_impl(
             from ._opt_cuda import cic_scatter_3d_cuda, cic_gather_3d_cuda
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             Y_c = Y.contiguous()
-            used_fused = cic_scatter_3d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G)
+            m2_buf = box_cache.get("_m2_buf3") if box_cache is not None else None
+            if m2_buf is None or m2_buf.device != dev:
+                m2_buf = torch.empty(1, device=dev, dtype=torch.float32)
+                if box_cache is not None:
+                    box_cache["_m2_buf3"] = m2_buf
+            m2_buf.zero_()
+            used_fused = cic_scatter_3d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G, m2_out=m2_buf)
             if not used_fused:
                 idx, wts, d2_out = _trilinear_indices_weights(Y, origin, inv_h, G)
                 in_box = (d2_out <= 0.0).to(torch.float32)
@@ -208,6 +223,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 for c in range(8):
                     grid_flat.scatter_add_(0, idx[c], wts[c] * m_in)
                 rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
+                m2_buf = (m_in * m_in).sum()
                 del grid_flat
             rho_fft = torch.fft.rfftn(rho_pad)
             del rho_pad
@@ -220,23 +236,39 @@ def _fft_cauchy_repulsion_3d_impl(
                 r0_idx = torch.minimum(r0_idx, G2 - r0_idx)
                 oc = (ou, r0_idx)
                 _OFFS_CACHE_3D[okey3] = oc
-            offs = oc[0] * h
-            dx = offs[:, None, None]; dy = offs[None, :, None]; dz = offs[None, None, :]
-            r2 = dx * dx + dy * dy + dz * dz
-            K = 1.0 / (1.0 + r2)
-            dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
-            del r2
-            K_fft_re = torch.fft.rfftn(K).real
-            del K
+            ker_key3 = (G, bool(core))
+            cached3 = None if (h_changed or box_cache is None or box_cache.get("_ker_key3") != ker_key3) else box_cache.get("_ker_fft3")
+            if cached3 is None:
+                offs = oc[0] * h
+                dx = offs[:, None, None]; dy = offs[None, :, None]; dz = offs[None, None, :]
+                r2 = dx * dx + dy * dy + dz * dz
+                K = 1.0 / (1.0 + r2)
+                dK = (torch.sqrt(K) * torch.pow(h * h + r2, -1.5)) if core else (K * K)
+                del r2
+                K_fft_re = torch.fft.rfftn(K).real
+                del K
+                Fx_k = torch.fft.rfftn(dx * dK)
+                del dK
+                h2_s = h * h
+                s_cic3 = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_s) + (6.0 / 27.0) / (1.0 + 2.0 * h2_s) + (1.0 / 27.0) / (1.0 + 3.0 * h2_s)
+                if box_cache is not None and G <= 64:
+                    prev3 = box_cache.get("_ker_fft3")
+                    if prev3 is not None and prev3[0].shape == K_fft_re.shape and prev3[1].shape == Fx_k.shape:
+                        prev3[0].copy_(K_fft_re); K_fft_re = prev3[0]
+                        prev3[1].copy_(Fx_k); Fx_k = prev3[1]
+                        prev3[2].copy_(s_cic3); s_cic3 = prev3[2]
+                    else:
+                        box_cache["_ker_fft3"] = (K_fft_re, Fx_k, s_cic3)
+                    box_cache["_ker_key3"] = ker_key3
+            else:
+                K_fft_re, Fx_k, s_cic3 = cached3
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * K_fft_re
-            z_t = ((2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)).clamp_min(1e-12)
-            del K_fft_re, pw
-            Fx_k = torch.fft.rfftn(dx * dK)
-            del dK
+            z_raw = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
+            z_t = (z_raw - s_cic3 * m2_buf.reshape(())).clamp_min(1e-12)
+            del pw
             Fx_grid = torch.fft.irfftn(rho_fft * Fx_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
             Fy_grid = torch.fft.irfftn(rho_fft * Fx_k.transpose(0, 1), s=(G2, G2, G2))[:G, :G, :G].contiguous()
             Fz_k = Fx_k[:G + 1].index_select(2, oc[1]).permute(2, 1, 0)
-            del Fx_k
             Fz_grid = torch.fft.irfftn(rho_fft * Fz_k, s=(G2, G2, G2))[:G, :G, :G].contiguous()
             del Fz_k, rho_fft
             scale_t = (-4.0 * beta_rep) / z_t
@@ -254,20 +286,35 @@ def _fft_cauchy_repulsion_3d_impl(
                 decay = decay * mass_pt
             return torch.stack([fx_i * decay * scale_t, fy_i * decay * scale_t, fz_i * decay * scale_t], dim=1), z_t, h, None
 
-        from .primitives import robust_quantile_bounds
-        q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
-        span = torch.clamp(q_hi - q_lo, min=1e-3)
-        pad = 0.10 * span + 1e-2
-        origin = q_lo - pad
-        extent = span + 2.0 * pad
-        width = float(extent.max().item())
-        h = width / (G - 1)
-        inv_h = 1.0 / h
+        if (not return_grid) and (not refresh_box) and box_cache is not None and "origin" in box_cache:
+            if box_cache.get("G") != G:
+                origin = box_cache["origin"]
+                width = float(box_cache["h"]) * float(box_cache["G"] - 1)
+                h = width / (G - 1)
+                inv_h = 1.0 / h
+                box_cache["h"] = h; box_cache["inv_h"] = inv_h; box_cache["G"] = G
+                box_cache.pop("_cpu_ker3", None)
+            else:
+                origin = box_cache["origin"]
+                h = float(box_cache["h"]); inv_h = float(box_cache["inv_h"])
+        else:
+            from .primitives import robust_quantile_bounds
+            q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
+            span = torch.clamp(q_hi - q_lo, min=1e-3)
+            pad = 0.10 * span + 1e-2
+            origin = q_lo - pad
+            extent = span + 2.0 * pad
+            width = float(extent.max().item())
+            h = width / (G - 1)
+            inv_h = 1.0 / h
+            if box_cache is not None and not return_grid:
+                box_cache["origin"] = origin; box_cache["h"] = h; box_cache["inv_h"] = inv_h; box_cache["G"] = G
+                box_cache.pop("_cpu_ker3", None)
 
         if dev.type == "cpu" and not return_grid and Y.dtype == torch.float32:
             from ._cpu import Mesh3D
             mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt, drop_outside=True)
-            grad_rep, Z_part = mesh_cpu.repulsion(h, core, beta_rep)
+            grad_rep, Z_part = mesh_cpu.repulsion(h, core, beta_rep, box_cache=box_cache)
             return grad_rep, Z_part, h, None
 
         if dev.type == "cpu":
@@ -312,7 +359,7 @@ def _fft_cauchy_repulsion_3d_impl(
         del dK, rho_fft
 
         if dev.type == "cpu":
-            grad_rep, Z_part = mesh_cpu.gather(Phi_grid, Fx_grid, Fy_grid, Fz_grid, beta_rep)
+            grad_rep, Z_part = mesh_cpu.gather(Phi_grid, Fx_grid, Fy_grid, Fz_grid, beta_rep, subtract_cauchy_self=True)
         else:
             phi_i = _trilinear_gather(Phi_grid.reshape(-1), idx, wts)
             fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts)
@@ -326,7 +373,10 @@ def _fft_cauchy_repulsion_3d_impl(
             fz_i = fz_i * decay_grad
             if mass_pt is not None:
                 fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
-            Z_part = max(float(phi_in.sum().item()), 1e-12)
+            m2_in_ex = float((m_in.double() ** 2).sum().item())
+            h2_ex = float(h) * float(h)
+            s_cic_ex = (8.0 / 27.0) + (12.0 / 27.0) / (1.0 + h2_ex) + (6.0 / 27.0) / (1.0 + 2.0 * h2_ex) + (1.0 / 27.0) / (1.0 + 3.0 * h2_ex)
+            Z_part = max(float(phi_in.sum().item()) - s_cic_ex * m2_in_ex, 1e-12)
             scale = -4.0 * beta_rep / Z_part
             grad_rep = torch.stack([fx_i * scale, fy_i * scale, fz_i * scale], dim=1)
 

@@ -8,26 +8,55 @@ import torch
 from ._cuda import _checked, _compiled
 
 
-def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=False):
-    """Launch CUDA kernel accepting both int and float scalar arguments."""
+_CUDA_DRIVER = None
+_CUDA_UNAVAILABLE = False
+_KERNEL_CACHE: dict[tuple[int, str, bytes, bool], object] = {}
+
+
+def _get_driver():
+    global _CUDA_DRIVER, _CUDA_UNAVAILABLE
+    if _CUDA_DRIVER is not None:
+        return _CUDA_DRIVER
+    if _CUDA_UNAVAILABLE:
+        return None
     try:
         from cuda.bindings import driver, nvrtc  # noqa: F401
+        _CUDA_DRIVER = driver
+        return driver
     except ImportError:
+        _CUDA_UNAVAILABLE = True
+        return None
+
+
+def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=False):
+    """Launch CUDA kernel accepting int, float, or ctypes scalar arguments."""
+    driver = _get_driver()
+    if driver is None:
         return False
     dev = tensors[0].device
-    assert all(t.is_contiguous() and t.device == dev for t in tensors)
+    dev_idx = dev.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    kkey = (dev_idx, source, name, fast_math)
+    kernel = _KERNEL_CACHE.get(kkey)
+    if kernel is None:
+        with torch.cuda.device(dev):
+            _, kernel = _compiled(dev_idx, source, name, fast_math)
+        _KERNEL_CACHE[kkey] = kernel
+    args = [ctypes.c_void_p(t.data_ptr()) for t in tensors]
+    for s in scalars:
+        if isinstance(s, ctypes._SimpleCData):
+            args.append(s)
+        elif isinstance(s, float):
+            args.append(ctypes.c_float(s))
+        else:
+            args.append(ctypes.c_int(s))
+    arr_t = ctypes.c_void_p * len(args)
+    ptrs = arr_t(*(ctypes.addressof(a) for a in args))
     with torch.cuda.device(dev):
-        _, kernel = _compiled(dev.index, source, name, fast_math)
-        args = [ctypes.c_void_p(t.data_ptr()) for t in tensors]
-        for s in scalars:
-            if isinstance(s, float):
-                args.append(ctypes.c_float(s))
-            else:
-                args.append(ctypes.c_int(s))
-        pointers = np.array([ctypes.addressof(a) for a in args], dtype=np.uintp)
         stream = torch.cuda.current_stream(dev).cuda_stream
         _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0,
-                                       stream, pointers.ctypes.data, 0))
+                                       stream, ctypes.addressof(ptrs), 0))
     return True
 
 
@@ -130,7 +159,7 @@ extern "C" __global__ void csr_att_cauchy_p3m_3d(
 _CIC_SCATTER_2D_SRC = r"""
 extern "C" __global__ void cic_scatter_2d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
-    float* rho_pad, const int N, const int G, const int G2, const int has_mass
+    float* rho_pad, float* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
 ) {
     const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
@@ -152,6 +181,7 @@ extern "C" __global__ void cic_scatter_2d(
     atomicAdd(&rho_pad[row0 + 1], ox * fy);
     atomicAdd(&rho_pad[row1],     mx * (1.f - fy));
     atomicAdd(&rho_pad[row1 + 1], mx * fy);
+    if (has_m2) atomicAdd(m2_out, m * m);
 }
 """
 
@@ -195,7 +225,7 @@ extern "C" __global__ void cic_gather_2d(
 _CIC_SCATTER_3D_SRC = r"""
 extern "C" __global__ void cic_scatter_3d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
-    float* rho_pad, const int N, const int G, const int G2, const int has_mass
+    float* rho_pad, float* m2_out, const int N, const int G, const int G2, const int has_mass, const int has_m2
 ) {
     const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
@@ -223,6 +253,7 @@ extern "C" __global__ void cic_scatter_3d(
     atomicAdd(&rho_pad[b10 + 1], w10 * fz);
     atomicAdd(&rho_pad[b11],     w11 * oz);
     atomicAdd(&rho_pad[b11 + 1], w11 * fz);
+    if (has_m2) atomicAdd(m2_out, m * m);
 }
 """
 
@@ -272,21 +303,21 @@ extern "C" __global__ void cic_gather_3d(
 _LMC_STATS_2D_SRC = r"""
 extern "C" __global__ void lmc_stats_2d(
     const float* Y, const float* Y_lm, const float* B_tgt,
-    float* sums3, const int N, const int L
+    double* sums3, const int N, const int L
 ) {
-    __shared__ float sA[256], sA2[256], sAB[256];
+    __shared__ double sA[256], sA2[256], sAB[256];
     const int tid = threadIdx.x;
-    const int i = blockIdx.x * blockDim.x + tid;
-    float a_sum = 0.f, a2_sum = 0.f, ab_sum = 0.f;
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    double a_sum = 0.0, a2_sum = 0.0, ab_sum = 0.0;
     if (i < N) {
         const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
-        const float* brow = B_tgt + i * L;
+        const float* brow = B_tgt + i * (long long)L;
         for (int m = 0; m < L; ++m) {
             const float dx = y0 - Y_lm[2 * m];
             const float dy = y1 - Y_lm[2 * m + 1];
             const float r = sqrtf(dx * dx + dy * dy + 1e-6f);
-            const float a = sqrtf(r + 1e-2f);
-            a_sum += a; a2_sum += a * a; ab_sum += a * brow[m];
+            const double a = (double)sqrtf(r + 1e-2f);
+            a_sum += a; a2_sum += a * a; ab_sum += a * (double)brow[m];
         }
     }
     sA[tid] = a_sum; sA2[tid] = a2_sum; sAB[tid] = ab_sum;
@@ -310,15 +341,18 @@ extern "C" __global__ void lmc_stats_2d(
 _LMC_GRAD_BAL_2D_SRC = r"""
 extern "C" __global__ void lmc_grad_bal_2d(
     const float* Y, const float* Y_lm, const float* B_tgt,
-    const float* sums3, float* out_pt, const int N, const int L
+    const double* sums3, float* out_pt, const int N, const int L
 ) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const float inv_nl = 1.f / (float)((double)N * (double)L);
-    const float mu_a = sums3[0] * inv_nl;
-    const float sig_a = sqrtf(fmaxf(sums3[1] * inv_nl - mu_a * mu_a, 1e-12f));
+    const double inv_nl_d = 1.0 / ((double)N * (double)L);
+    const double mu_a_d = sums3[0] * inv_nl_d;
+    const double var_d = sums3[1] * inv_nl_d - mu_a_d * mu_a_d;
+    const float inv_nl = (float)inv_nl_d;
+    const float mu_a = (float)mu_a_d;
+    const float sig_a = (float)sqrt(var_d > 1e-12 ? var_d : 1e-12);
     const float inv_sig = 1.f / sig_a;
-    const float r_corr = (sums3[2] * inv_nl) * inv_sig;
+    const float r_corr = (float)((sums3[2] * inv_nl_d) / (double)sig_a);
     const float r_inv_sig = r_corr * inv_sig;
     const float y0 = Y[2 * i], y1 = Y[2 * i + 1];
     const float* brow = B_tgt + i * L;
@@ -340,22 +374,22 @@ extern "C" __global__ void lmc_grad_bal_2d(
 _LMC_STATS_3D_SRC = r"""
 extern "C" __global__ void lmc_stats_3d(
     const float* Y, const float* Y_lm, const float* B_tgt,
-    float* sums3, const int N, const int L
+    double* sums3, const int N, const int L
 ) {
-    __shared__ float sA[256], sA2[256], sAB[256];
+    __shared__ double sA[256], sA2[256], sAB[256];
     const int tid = threadIdx.x;
-    const int i = blockIdx.x * blockDim.x + tid;
-    float a_sum = 0.f, a2_sum = 0.f, ab_sum = 0.f;
+    const long long i = (long long)blockIdx.x * blockDim.x + tid;
+    double a_sum = 0.0, a2_sum = 0.0, ab_sum = 0.0;
     if (i < N) {
         const float y0 = Y[3 * i], y1 = Y[3 * i + 1], y2 = Y[3 * i + 2];
-        const float* brow = B_tgt + i * L;
+        const float* brow = B_tgt + i * (long long)L;
         for (int m = 0; m < L; ++m) {
             const float dx = y0 - Y_lm[3 * m];
             const float dy = y1 - Y_lm[3 * m + 1];
             const float dz = y2 - Y_lm[3 * m + 2];
             const float r = sqrtf(dx * dx + dy * dy + dz * dz + 1e-6f);
-            const float a = sqrtf(r + 1e-2f);
-            a_sum += a; a2_sum += a * a; ab_sum += a * brow[m];
+            const double a = (double)sqrtf(r + 1e-2f);
+            a_sum += a; a2_sum += a * a; ab_sum += a * (double)brow[m];
         }
     }
     sA[tid] = a_sum; sA2[tid] = a2_sum; sAB[tid] = ab_sum;
@@ -379,15 +413,18 @@ extern "C" __global__ void lmc_stats_3d(
 _LMC_GRAD_BAL_3D_SRC = r"""
 extern "C" __global__ void lmc_grad_bal_3d(
     const float* Y, const float* Y_lm, const float* B_tgt,
-    const float* sums3, float* out_pt, const int N, const int L
+    const double* sums3, float* out_pt, const int N, const int L
 ) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const float inv_nl = 1.f / (float)((double)N * (double)L);
-    const float mu_a = sums3[0] * inv_nl;
-    const float sig_a = sqrtf(fmaxf(sums3[1] * inv_nl - mu_a * mu_a, 1e-12f));
+    const double inv_nl_d = 1.0 / ((double)N * (double)L);
+    const double mu_a_d = sums3[0] * inv_nl_d;
+    const double var_d = sums3[1] * inv_nl_d - mu_a_d * mu_a_d;
+    const float inv_nl = (float)inv_nl_d;
+    const float mu_a = (float)mu_a_d;
+    const float sig_a = (float)sqrt(var_d > 1e-12 ? var_d : 1e-12);
     const float inv_sig = 1.f / sig_a;
-    const float r_corr = (sums3[2] * inv_nl) * inv_sig;
+    const float r_corr = (float)((sums3[2] * inv_nl_d) / (double)sig_a);
     const float r_inv_sig = r_corr * inv_sig;
     const float y0 = Y[3 * i], y1 = Y[3 * i + 1], y2 = Y[3 * i + 2];
     const float* brow = B_tgt + i * L;
@@ -411,9 +448,9 @@ extern "C" __global__ void lmc_grad_bal_3d(
 _JACOBS_STEP_SRC = r"""
 extern "C" __global__ void jacobs_step(
     float* Y, float* vel, float* gains, const float* grad,
-    const int ND, const float lr, const float mom
+    const long long ND, const float lr, const float mom
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ND) return;
     const float g = grad[i];
     const float v = vel[i];
@@ -460,13 +497,15 @@ class CudaAttraction:
         )
 
 
-def cic_scatter_2d_cuda(Y, origin, inv_h_t, mass, rho_pad, G):
+def cic_scatter_2d_cuda(Y, origin, inv_h_t, mass, rho_pad, G, m2_out=None):
     N = len(Y)
     has_m = 1 if mass is not None else 0
+    has_m2 = 1 if m2_out is not None else 0
     m_t = mass.contiguous() if mass is not None else Y
+    m2_t = m2_out if has_m2 else rho_pad
     return _launch_ex(_CIC_SCATTER_2D_SRC, b"cic_scatter_2d",
-                      (Y, origin, inv_h_t, m_t, rho_pad),
-                      (N, int(G), int(2 * G), has_m), (N + 255) // 256, 256, fast_math=True)
+                      (Y, origin, inv_h_t, m_t, rho_pad, m2_t),
+                      (N, int(G), int(2 * G), has_m, has_m2), (N + 255) // 256, 256, fast_math=True)
 
 
 def cic_gather_2d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, scale_t, out, G):
@@ -478,13 +517,15 @@ def cic_gather_2d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, scale_t, out, G):
                       (N, int(G), has_m), (N + 255) // 256, 256, fast_math=True)
 
 
-def cic_scatter_3d_cuda(Y, origin, inv_h_t, mass, rho_pad, G):
+def cic_scatter_3d_cuda(Y, origin, inv_h_t, mass, rho_pad, G, m2_out=None):
     N = len(Y)
     has_m = 1 if mass is not None else 0
+    has_m2 = 1 if m2_out is not None else 0
     m_t = mass.contiguous() if mass is not None else Y
+    m2_t = m2_out if has_m2 else rho_pad
     return _launch_ex(_CIC_SCATTER_3D_SRC, b"cic_scatter_3d",
-                      (Y, origin, inv_h_t, m_t, rho_pad),
-                      (N, int(G), int(2 * G), has_m), (N + 255) // 256, 256, fast_math=True)
+                      (Y, origin, inv_h_t, m_t, rho_pad, m2_t),
+                      (N, int(G), int(2 * G), has_m, has_m2), (N + 255) // 256, 256, fast_math=True)
 
 
 def cic_gather_3d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, Fz, scale_t, out, G):
@@ -496,11 +537,21 @@ def cic_gather_3d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, Fz, scale_t, out, G):
                       (N, int(G), has_m), (N + 255) // 256, 256, fast_math=True)
 
 
+_SUMS3_F64_CACHE: dict[int, torch.Tensor] = {}
+
+
 def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt):
     N, D = Y.shape
     L = Y_lm.shape[0]
     if D not in (2, 3):
         return False
+    if sums3.dtype != torch.float64:
+        di = Y.device.index if Y.device.index is not None else torch.cuda.current_device()
+        buf = _SUMS3_F64_CACHE.get(di)
+        if buf is None:
+            buf = torch.empty(3, device=Y.device, dtype=torch.float64)
+            _SUMS3_F64_CACHE[di] = buf
+        sums3 = buf
     sums3.zero_()
     blocks = (N + 255) // 256
     if D == 2:
@@ -521,7 +572,7 @@ def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt):
 def jacobs_step_cuda(Y, vel, gains, grad, lr: float, mom: float) -> bool:
     nd = int(Y.numel())
     return _launch_ex(_JACOBS_STEP_SRC, b"jacobs_step",
-                      (Y, vel, gains, grad), (nd, float(lr), float(mom)),
+                      (Y, vel, gains, grad), (ctypes.c_longlong(nd), float(lr), float(mom)),
                       (nd + 255) // 256, 256, fast_math=True)
 
 
@@ -560,3 +611,48 @@ def bary_spread_cuda(
         (int(N), int(K), int(D), float(alpha_self), float(alpha_spread)),
         (N + 255) // 256, 256, fast_math=True,
     )
+
+
+_BARY_REDUCE_SRC = r"""
+extern "C" __global__ void bary_reduce_nd(
+    const float* Y, const long long* lm_idx, const float* B_vals,
+    float* Z_out, const int N, const int K, const int D
+) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const long long* id_row = lm_idx + i * K;
+    const float* bw_row = B_vals + i * K;
+    const float* yi = Y + i * D;
+    for (int k = 0; k < K; ++k) {
+        const float w = bw_row[k];
+        float* zk = Z_out + id_row[k] * D;
+        for (int d = 0; d < D; ++d) {
+            atomicAdd(&zk[d], w * yi[d]);
+        }
+    }
+}
+"""
+
+
+def bary_reduce_cuda(
+    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_mass: torch.Tensor,
+    Z_out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Fused Z = (B^T Y) / mass on CUDA without per-slot index_add_ loops."""
+    N, D = Y.shape
+    M = inv_mass.shape[0]
+    K = lm_idx.shape[1]
+    if Z_out is None:
+        Z_out = torch.zeros((M, D), device=Y.device, dtype=Y.dtype)
+    else:
+        Z_out.zero_()
+    ok = _launch_ex(
+        _BARY_REDUCE_SRC, b"bary_reduce_nd",
+        (Y.contiguous(), lm_idx.contiguous(), B_vals.contiguous(), Z_out),
+        (int(N), int(K), int(D)),
+        (N + 255) // 256, 256, fast_math=True,
+    )
+    if not ok:
+        return None
+    Z_out.mul_(inv_mass.unsqueeze(1))
+    return Z_out

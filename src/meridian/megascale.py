@@ -19,13 +19,14 @@ from ._metrics import normalize_chunk_torch, normalize_rows_float32, preprocess_
 from .primitives import density_tempered_seeding, get_device
 
 
-def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
-    """Full-corpus streaming density-tempered sample without replacement (dense or sparse CSR).
+def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
+    """Full-corpus streaming density-tempered sample with exact Horvitz-Thompson weights.
 
-    Fits a sqrt-codebook on a bounded sample, then streams ALL N rows in memory-bounded
-    chunks to compute exact global cell populations and select the top `size` arrivals
-    under exponential clocks weighted by sqrt(n_cell) — supporting arbitrary `atlas_size <= N`
-    (no 1.5M ceiling) and native sparse CSR without ever densifying the full matrix.
+    Fits a sqrt-codebook on a bounded sample, streams ALL N rows in memory-bounded chunks to
+    compute exact global cell populations (and exact full-corpus Chan/Welford mean/scale for
+    Euclidean inputs), selects the top `size` arrivals under exponential clocks weighted by
+    sqrt(n_cell), and computes exact post-stratified Horvitz-Thompson weights
+    w_tilde_i = (size / N) * (n_{c(i)} / m_{c(i)}) summing to `size`.
     """
     n = int(x.shape[0])
     d = int(x.shape[1])
@@ -33,7 +34,7 @@ def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
     x_src = (x.tocsr() if not sparse.isspmatrix_csr(x) else x) if is_sp else x
 
     if n <= size:
-        return x_src, np.arange(n, dtype=np.int64)
+        return x_src, np.arange(n, dtype=np.int64), None, None, None
 
     rng = np.random.default_rng(seed)
     # 1. Fit codebook on a bounded sample (<= 200k rows, <= ~256 MB float32)
@@ -59,29 +60,62 @@ def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
     chunk = max(1024, min(262_144, (1 << 26) // max(d, n_cb, 1)))
 
     # 2. Pass 1 over ALL N rows: exact global cell counts + exact NaN/Inf validation
+    # + exact Chan/Welford parallel mean/variance for Euclidean inputs (zero extra pass).
     counts = np.zeros(len(cb_centroids), dtype=np.int64)
     cell_chunks: list[np.ndarray] | None = [] if n <= 20_000_000 else None
+    track_stats = metric == "euclidean"
+    wf_n = 0
+    wf_mean = torch.zeros(d, device=device, dtype=torch.float64) if track_stats else None
+    wf_m2 = torch.zeros((), device=device, dtype=torch.float64) if track_stats else None
     for a in range(0, n, chunk):
         b = min(a + chunk, n)
         part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
-        q = normalize_chunk_torch(torch.as_tensor(part, device=device), metric, mean_t, x_scale)
+        raw_t = torch.as_tensor(part, device=device)
+        q = normalize_chunk_torch(raw_t, metric, mean_t, x_scale)
+        if track_stats:
+            wf_sub = max(256, (1 << 23) // max(d, 1))
+            for sa in range(0, int(raw_t.shape[0]), wf_sub):
+                sb = min(sa + wf_sub, int(raw_t.shape[0]))
+                t64 = raw_t[sa:sb].double()
+                nb = sb - sa
+                blk_mean = t64.mean(dim=0)
+                blk_m2 = (t64 - blk_mean.unsqueeze(0)).square().sum()
+                if wf_n == 0:
+                    wf_mean = blk_mean
+                    wf_m2 = blk_m2
+                    wf_n = nb
+                else:
+                    tot_n = wf_n + nb
+                    delta = blk_mean - wf_mean
+                    wf_mean = wf_mean + delta * (float(nb) / float(tot_n))
+                    wf_m2 = wf_m2 + blk_m2 + delta.square().sum() * (float(wf_n) * float(nb) / float(tot_n))
+                    wf_n = tot_n
         c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
         counts += np.bincount(c_ids, minlength=len(cb_centroids))
         if cell_chunks is not None:
             cell_chunks.append(c_ids.astype(np.int16, copy=False))
     sqrt_counts = np.sqrt(np.maximum(counts, 1).astype(np.float64))
 
+    full_mean = None
+    full_scale = None
+    if track_stats and wf_n > 0:
+        full_mean = wf_mean.cpu().numpy().astype(np.float64)
+        fs = math.sqrt(max(float(wf_m2.item()) / float(max(wf_n * d, 1)), 0.0))
+        full_scale = fs if (math.isfinite(fs) and fs > 0.0) else 1.0
+
     # 3. Pass 2: select exact top-`size` arrivals across ALL N rows in O(size) RAM
     if cell_chunks is not None:
         all_cells = np.concatenate(cell_chunks)
         del cell_chunks
         times = rng.standard_exponential(n) * sqrt_counts[all_cells]
-        del all_cells
         pick = np.argpartition(times, size - 1)[:size]
         pick.sort()
+        pick_cells = all_cells[pick].astype(np.int64, copy=False)
+        del all_cells
     else:
         best_times = np.empty(0, dtype=np.float64)
         best_ids = np.empty(0, dtype=np.int64)
+        best_cells = np.empty(0, dtype=np.int64)
         for a in range(0, n, chunk):
             b = min(a + chunk, n)
             part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
@@ -89,24 +123,39 @@ def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
             c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
             t_blk = rng.standard_exponential(b - a) * sqrt_counts[c_ids]
             id_blk = np.arange(a, b, dtype=np.int64)
+            c_blk = c_ids.astype(np.int64, copy=False)
             if len(best_times) == 0:
                 if len(t_blk) <= size:
-                    best_times, best_ids = t_blk, id_blk
+                    best_times, best_ids, best_cells = t_blk, id_blk, c_blk
                 else:
                     sel = np.argpartition(t_blk, size - 1)[:size]
-                    best_times, best_ids = t_blk[sel], id_blk[sel]
+                    best_times, best_ids, best_cells = t_blk[sel], id_blk[sel], c_blk[sel]
             else:
                 comb_t = np.concatenate([best_times, t_blk])
                 comb_i = np.concatenate([best_ids, id_blk])
+                comb_c = np.concatenate([best_cells, c_blk])
                 if len(comb_t) <= size:
-                    best_times, best_ids = comb_t, comb_i
+                    best_times, best_ids, best_cells = comb_t, comb_i, comb_c
                 else:
                     sel = np.argpartition(comb_t, size - 1)[:size]
-                    best_times, best_ids = comb_t[sel], comb_i[sel]
-        pick = np.sort(best_ids)
+                    best_times, best_ids, best_cells = comb_t[sel], comb_i[sel], comb_c[sel]
+        ord_id = np.argsort(best_ids)
+        pick = best_ids[ord_id]
+        pick_cells = best_cells[ord_id]
+
+    m_c = np.bincount(pick_cells, minlength=len(counts))
+    w_raw = counts[pick_cells].astype(np.float64) / np.maximum(m_c[pick_cells], 1).astype(np.float64)
+    w_sum = float(w_raw.sum())
+    w_tilde = (w_raw * (float(size) / max(w_sum, 1e-12))).astype(np.float32)
 
     sample = x_src[pick]
-    return sample, pick.astype(np.int64, copy=False)
+    return sample, pick.astype(np.int64, copy=False), w_tilde, full_mean, full_scale
+
+
+def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
+    """Full-corpus streaming density-tempered sample without replacement (dense or sparse CSR)."""
+    sample, pick, _, _, _ = _choose_atlas_weighted(x, size, device, seed, metric=metric)
+    return sample, pick
 
 
 def _choose_atlas(x, size, device, seed, metric="euclidean"):
@@ -173,11 +222,16 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
     metric = getattr(model, "metric", "euclidean")
-    sample, atlas_idx = _choose_atlas_with_indices(X_np, atlas_size, dev, model.seed, metric=metric)
+    sample, atlas_idx, w_tilde, full_mean, full_scale = _choose_atlas_weighted(
+        X_np, atlas_size, dev, model.seed, metric=metric
+    )
     times.append(time.perf_counter())
     # Fit a separate instance so a failed streaming pass cannot leave a
     # partially fitted estimator or references to a stale device cache.
-    atlas = copy.copy(model)._fit_reference(sample, atlas=True)
+    atlas = copy.copy(model)._fit_reference(
+        sample, atlas=True, sample_weights=w_tilde,
+        x_mean_override=full_mean, x_scale_override=full_scale,
+    )
     del sample
     times.append(time.perf_counter())
     # Project training rows onto the atlas with the exact same placement & novelty law as transform().

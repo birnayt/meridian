@@ -213,6 +213,7 @@ def test_fft_cauchy_matches_exact_on2():
     diff = Y.unsqueeze(1) - Y.unsqueeze(0)
     r2 = (diff * diff).sum(dim=2)
     inv1 = 1.0 / (1.0 + r2)
+    inv1.fill_diagonal_(0.0)
     Z_exact = float(inv1.sum().item())
     g_exact = (-4.0 / Z_exact) * (diff * (inv1 * inv1).unsqueeze(2)).sum(dim=1)
     g_fft, Z_fft = fft_cauchy_repulsion_2d(Y, grid_size=256, beta_rep=1.0)

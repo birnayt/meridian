@@ -120,7 +120,11 @@ def compute_developable_macro_metric(
         return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
     counts = _mutual_patch_counts(knn_idx, assign, M)
-    u_e, v_e = np.where((counts >= MIN_MUTUAL) & (np.arange(M)[:, None] < np.arange(M)[None, :]))
+    # Scale-invariant conductance floor: at least MIN_MUTUAL mutual edges and >= 1% of the
+    # smaller endpoint patch's total mutual boundary degree (prevents single noisy bridges at large N).
+    deg_patch = counts.sum(axis=1)
+    min_req = np.maximum(MIN_MUTUAL, np.ceil(0.01 * np.minimum(deg_patch[:, None], deg_patch[None, :])).astype(np.int64))
+    u_e, v_e = np.where((counts >= min_req) & (np.arange(M)[:, None] < np.arange(M)[None, :]))
     if len(u_e) == 0:
         return torch.as_tensor(D_amb, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": []}
 
@@ -134,6 +138,7 @@ def compute_developable_macro_metric(
     D_out = D_amb.copy()
     alpha_patch = np.zeros(M, dtype=np.float64)
     comp_diags: list[dict] = []
+    full_smacof_Z: np.ndarray | None = None
 
     for c in range(n_comp):
         ii = np.where(labels == c)[0]
@@ -193,6 +198,10 @@ def compute_developable_macro_metric(
         alpha_patch[ii] = a
         if a > 0.0:
             D_out[np.ix_(ii, ii)] = (1.0 - a) * D_sub + a * Dz
+            if len(ii) == M:
+                z_full = np.empty((M, 2), dtype=np.float64)
+                z_full[ii] = Z
+                full_smacof_Z = z_full
 
         comp_diags.append({
             "n": int(len(ii)),
@@ -210,4 +219,6 @@ def compute_developable_macro_metric(
         "alpha_patch": torch.as_tensor(alpha_patch, dtype=torch.float32),
         "components": sorted(comp_diags, key=lambda d: -d["mass"])[:6],
     }
+    if full_smacof_Z is not None:
+        diag["smacof_Z"] = torch.as_tensor(full_smacof_Z, dtype=torch.float32)
     return torch.as_tensor(D_out, device=dev, dtype=dtype), alpha_eff, diag

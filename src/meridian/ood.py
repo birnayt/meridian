@@ -224,10 +224,12 @@ def place_queries_with_diagnostics(
 ) -> dict[str, torch.Tensor]:
     """Project independent queries without changing any reference coordinates.
 
-    Each connected query is placed at the scale-invariant, perplexity-calibrated
-    Cauchy Weiszfeld local mode of its coherent k nearest reference neighbors,
-    preserving local 2D/3D neighborhood geometry without displacing OOD clouds
-    along shared 1D patch rays. Only strictly edgeless precomputed query rows
+    Each connected query is initialized at its highest weighted-KDE neighbor,
+    refined by Cauchy-IRLS on raw perplexity-calibrated weights, and projected
+    via dual k x k kernel-ridge Moving Least Squares (lambda = tr(K) / k) with
+    continuous OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)), preserving
+    local tangent geometry without displacing OOD clouds along shared 1D patch
+    rays. Only strictly edgeless precomputed query rows
     (zero graph neighbors) fall back to an open-space site outside the reference
     cloud. Novelty, in-distribution support, macro distortion, and local
     sensitivity are returned as diagnostics without distorting map coordinates.
@@ -283,14 +285,20 @@ def place_queries_with_diagnostics(
         else:
             h2 = torch.ones(len(idx), device=dev, dtype=r2.dtype)
 
-        mode = nbr[:, 0]
-        coherent = weights / (1.0 + (nbr - mode[:, None]).square().sum(2) / h2[:, None])
-        y = (coherent[:, :, None] * nbr).sum(1) / coherent.sum(1, keepdim=True).clamp_min(1.e-12)
+        # 1. Smooth weighted-KDE mode initialization (no discontinuous nbr[:, 0] anchor)
+        kde = (weights[:, None, :] / (1.0 + r2 / h2[:, None, None])).sum(dim=2)
+        if v_sl is not None:
+            kde = torch.where(v_sl, kde, torch.full_like(kde, -1.0))
+        j_star = kde.argmax(dim=1)
+        y = nbr[torch.arange(len(idx), device=dev), j_star]
         del r2
+        # 2. Cauchy-IRLS on raw weights (rejects torn-manifold outliers smoothly across bisectors)
+        delta = y[:, None] - nbr
+        gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
         for _ in range(n_newton):
-            delta = y[:, None] - nbr
-            gc = coherent / (1.0 + delta.square().sum(2) / h2[:, None])
             y = (gc[:, :, None] * nbr).sum(1) / gc.sum(1, keepdim=True).clamp_min(1.e-12)
+            delta = y[:, None] - nbr
+            gc = weights / (1.0 + delta.square().sum(2) / h2[:, None])
         delta = y[:, None] - nbr
         d2 = delta.square().sum(2)
         if v_sl is not None:
@@ -300,6 +308,38 @@ def place_queries_with_diagnostics(
         else:
             near = d.min(dim=1).values
         y_placed = y
+        mls_gram = None
+
+        # 3. Dual k x k kernel-ridge Moving Least Squares (1st-order local tangent projection)
+        # with continuous 1-Lipschitz OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)).
+        if has_features and k >= 2:
+            g_sum = gc.sum(dim=1, keepdim=True)
+            g = gc / g_sum.clamp_min(1.e-12)
+            x_nbr = dev_state["X_ref"][idx]
+            x_bar = (g[:, :, None] * x_nbr).sum(dim=1)
+            dX = x_nbr - x_bar[:, None]
+            dY = nbr - y[:, None]
+            sg = g.sqrt()
+            Xw = sg[:, :, None] * dX
+            Yw = sg[:, :, None] * dY
+            K = torch.bmm(Xw, Xw.transpose(1, 2))
+            trK = K.diagonal(dim1=1, dim2=2).sum(dim=1)
+            lam = (trK / float(k)).clamp_min(1.e-12)
+            eye_k = torch.eye(k, device=dev, dtype=K.dtype).unsqueeze(0)
+            A_mat = K + lam[:, None, None] * eye_k
+            rhs = torch.bmm(Xw, (x - x_bar).unsqueeze(-1))
+            coef = torch.linalg.solve(A_mat, rhs)
+            dy = torch.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
+            alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
+            ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
+            y_placed = torch.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
+            if return_diagnostics and compute_ift:
+                # Exact local Jacobian Gram matrix J J^T = Yw^T A^{-1} K A^{-1} Yw (out_dim x out_dim)
+                # without ever materializing a D x D or D x out_dim matrix.
+                AY = torch.linalg.solve(A_mat, Yw)
+                KAY = torch.bmm(K, AY)
+                raw_gram = torch.bmm(AY.transpose(1, 2), KAY) * alpha_tan.square()[:, None, None]
+                mls_gram = torch.where(ok_mls[:, None, None], raw_gram, torch.zeros_like(raw_gram))
 
         if empty_q is not None and bool(empty_q.any()):
             y_ref = dev_state["Y_ref"]
@@ -331,9 +371,16 @@ def place_queries_with_diagnostics(
             else:
                 result["distortion_kl"][sl] = 0.0
             if compute_ift and has_features:
-                curv_denom = (h2[:, None] + d2) if h2 is not None else (1.0 + d2)
-                jac, ani = _local_sensitivity(x, dev_state["X_ref"][idx], delta,
-                                              2 * coherent / curv_denom, width, d)
-                result["jacobian_norm"][sl] = jac
-                result["crowding_anisotropy"][sl] = ani
+                if mls_gram is not None:
+                    evals = torch.linalg.eigvalsh(mls_gram).clamp_min(1.e-12).sqrt()
+                    s1 = evals[:, -1]
+                    s_min = evals[:, 0]
+                    result["jacobian_norm"][sl] = s1
+                    result["crowding_anisotropy"][sl] = torch.log(s1 / s_min)
+                else:
+                    curv_denom = (h2[:, None] + d2) if h2 is not None else (1.0 + d2)
+                    jac, ani = _local_sensitivity(x, dev_state["X_ref"][idx], delta,
+                                                  2 * gc / curv_denom, width, d)
+                    result["jacobian_norm"][sl] = jac
+                    result["crowding_anisotropy"][sl] = ani
     return result

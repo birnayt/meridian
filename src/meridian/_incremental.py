@@ -501,7 +501,7 @@ def _warm_relax_reference(
                 Bp_mat = (Bp_comb - mu_bp) / sig_bp
                 inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
                 if comp > 0.0:
-                    target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp)
+                    target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp, n_components=out_dim)
                     W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(torch.float32)
                     W_comp.fill_diagonal_(0.0)
 

@@ -26,6 +26,36 @@ _CDF = (
 )
 _CDF[0], _CDF[-1] = 0.0, 1.0
 _DISC_MEDIAN = float(np.interp(0.5, _CDF, _S))
+_BALL_CDF_CACHE: dict[int, tuple[np.ndarray, float]] = {2: (_CDF, _DISC_MEDIAN)}
+
+
+def _ball_cdf_table(dim: int) -> tuple[np.ndarray, float]:
+    """Exact pairwise-distance CDF and median for two i.i.d. uniform points in the unit d-ball."""
+    d = max(2, int(dim))
+    cached = _BALL_CDF_CACHE.get(d)
+    if cached is not None:
+        return cached
+    if d == 3:
+        cdf = _S ** 3 - (9.0 / 16.0) * (_S ** 4) + (1.0 / 32.0) * (_S ** 6)
+    else:
+        from scipy.special import betainc
+        # Tu & Fischbach (2002): f_d(s) = d * s^(d-1) * I_{1 - s^2/4}((d+1)/2, 1/2) on [0, 2].
+        # Compute in log-domain for s^(d-1) to avoid overflow at high d.
+        x = np.clip(1.0 - 0.25 * _S * _S, 0.0, 1.0)
+        ib = betainc(0.5 * (d + 1), 0.5, x)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_pdf = np.log(float(d)) + (d - 1) * np.log(np.maximum(_S, 1e-300)) + np.log(np.maximum(ib, 1e-300))
+        log_pdf = np.where((_S > 0.0) & (ib > 0.0), log_pdf, -np.inf)
+        m_log = float(np.max(log_pdf))
+        pdf = np.exp(log_pdf - m_log) if np.isfinite(m_log) else np.ones_like(_S)
+        cdf = np.zeros_like(_S)
+        cdf[1:] = np.cumsum(0.5 * (pdf[:-1] + pdf[1:]) * np.diff(_S))
+        cdf = cdf / max(float(cdf[-1]), 1e-300)
+    cdf = np.clip(cdf, 0.0, 1.0)
+    cdf[0], cdf[-1] = 0.0, 1.0
+    med = float(np.interp(0.5, cdf, _S))
+    _BALL_CDF_CACHE[d] = (cdf, med)
+    return cdf, med
 
 _TRIU_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -77,6 +107,7 @@ def macro_target(
     power: float = 1.0,
     blend: float = 1.0,
     exponent: float = 1.0,
+    n_components: int = 2,
 ) -> torch.Tensor:
     """Target distances in units of their mass-weighted median over finite pairs.
 
@@ -106,7 +137,8 @@ def macro_target(
     ws = w[order]
     cum = torch.cumsum(ws, 0)
     rank = ((cum - 0.5 * ws) / cum[-1].clamp_min(1e-300)).cpu().numpy()
-    law = torch.as_tensor(np.interp(rank, _CDF, _S) / _DISC_MEDIAN, device=D.device, dtype=D.dtype)
+    cdf_d, med_d = _ball_cdf_table(n_components)
+    law = torch.as_tensor(np.interp(rank, cdf_d, _S) / max(med_d, 1e-12), device=D.device, dtype=D.dtype)
     disc = torch.zeros_like(x)
     pos = idx_f[order]
     disc[iu[0][pos], iu[1][pos]] = law
