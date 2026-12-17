@@ -142,38 +142,71 @@ def _fft_cauchy_repulsion_3d_impl(
     beta_rep: float = 1.0,
     return_grid: bool = False,
     mass_pt: torch.Tensor | None = None,
-    core: bool = True,
+    core: bool = False,
     step_size: float = 0.0,
     width_hint: float | None = None,
+    box_cache: dict | None = None,
+    refresh_box: bool = True,
+    exact_small: bool = False,
 ):
-    """3D FFT particle-mesh Cauchy repulsion on an exact bounding box and fixed grid G."""
+    """3D particle-mesh Cauchy repulsion on a robust quantile bulk-support domain."""
+    N = Y.shape[0]
     dev = Y.device
     G = 64 if grid_size is None else int(grid_size)
     G = max(8, G)
     G2 = 2 * G
 
     with torch.no_grad():
-        ymin = Y.min(dim=0).values
-        ymax = Y.max(dim=0).values
-        span = torch.clamp(ymax - ymin, min=1e-3)
-        pad = 0.08 * span + 1e-2
-        origin = ymin - pad
-        extent = span + 2.0 * pad
+        if exact_small and dev.type == "cuda" and not return_grid and not core and mass_pt is None and N <= 2048:
+            yn = (Y * Y).sum(dim=1)
+            r2 = (yn.unsqueeze(1) + yn.unsqueeze(0) - 2.0 * (Y @ Y.T)).clamp_min_(0.0)
+            K = 1.0 / (1.0 + r2)
+            K.fill_diagonal_(0.0)
+            z_t = K.sum().clamp_min(1e-12)
+            dK = K * K
+            F = dK.sum(dim=1, keepdim=True) * Y - (dK @ Y)
+            scale_t = (-4.0 * beta_rep) / z_t
+            return F * scale_t, z_t, 0.0, None
 
         if dev.type == "cuda" and not return_grid:
-            width_t = extent.max()
-            h = width_t / float(G - 1)
-            inv_h = float(G - 1) / width_t
+            if refresh_box or box_cache is None or "origin" not in box_cache:
+                from .primitives import robust_quantile_bounds
+                q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
+                span = torch.clamp(q_hi - q_lo, min=1e-3)
+                pad = 0.10 * span + 1e-2
+                origin = (q_lo - pad).contiguous()
+                width_t = (span + 2.0 * pad).max()
+                h = width_t / float(G - 1)
+                inv_h = (float(G - 1) / width_t).contiguous()
+                if box_cache is not None:
+                    box_cache["origin"] = origin
+                    box_cache["h"] = h
+                    box_cache["inv_h"] = inv_h
+                    box_cache["G"] = G
+            elif box_cache.get("G") != G:
+                origin = box_cache["origin"]
+                width_t = box_cache["h"] * float(box_cache["G"] - 1)
+                h = width_t / float(G - 1)
+                inv_h = (float(G - 1) / width_t).contiguous()
+                box_cache["h"] = h
+                box_cache["inv_h"] = inv_h
+                box_cache["G"] = G
+            else:
+                origin = box_cache["origin"]
+                h = box_cache["h"]
+                inv_h = box_cache["inv_h"]
+
             from ._opt_cuda import cic_scatter_3d_cuda, cic_gather_3d_cuda
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             Y_c = Y.contiguous()
-            orig_c = origin.contiguous()
-            used_fused = cic_scatter_3d_cuda(Y_c, orig_c, inv_h, mass_pt, rho_pad, G)
+            used_fused = cic_scatter_3d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G)
             if not used_fused:
-                idx, wts, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
+                idx, wts, d2_out = _trilinear_indices_weights(Y, origin, inv_h, G)
+                in_box = (d2_out <= 0.0).to(torch.float32)
+                m_in = (mass_pt * in_box) if mass_pt is not None else in_box
                 grid_flat = torch.zeros(G * G * G, device=dev, dtype=torch.float32)
                 for c in range(8):
-                    grid_flat.scatter_add_(0, idx[c], wts[c] * mass_pt if mass_pt is not None else wts[c])
+                    grid_flat.scatter_add_(0, idx[c], wts[c] * m_in)
                 rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
                 del grid_flat
             rho_fft = torch.fft.rfftn(rho_pad)
@@ -196,8 +229,7 @@ def _fft_cauchy_repulsion_3d_impl(
             K_fft_re = torch.fft.rfftn(K).real
             del K
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * K_fft_re
-            z_t = (2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)
-            z_t = z_t.clamp_min(1e-12)
+            z_t = ((2.0 * pw.sum() - pw[:, :, 0].sum() - pw[:, :, G].sum()) / float(G2 * G2 * G2)).clamp_min(1e-12)
             del K_fft_re, pw
             Fx_k = torch.fft.rfftn(dx * dK)
             del dK
@@ -212,35 +244,44 @@ def _fft_cauchy_repulsion_3d_impl(
                 scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
             if used_fused:
                 grad_rep = torch.empty_like(Y_c)
-                cic_gather_3d_cuda(Y_c, orig_c, inv_h, mass_pt, Fx_grid, Fy_grid, Fz_grid, scale_t, grad_rep, G)
+                cic_gather_3d_cuda(Y_c, origin, inv_h, mass_pt, Fx_grid, Fy_grid, Fz_grid, scale_t, grad_rep, G)
                 return grad_rep, z_t, h, None
             fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts)
             fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts)
             fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts)
+            decay = torch.pow(1.0 + d2_out, -1.5)
             if mass_pt is not None:
-                fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
-            return torch.stack([fx_i * scale_t, fy_i * scale_t, fz_i * scale_t], dim=1), z_t, h, None
+                decay = decay * mass_pt
+            return torch.stack([fx_i * decay * scale_t, fy_i * decay * scale_t, fz_i * decay * scale_t], dim=1), z_t, h, None
 
+        from .primitives import robust_quantile_bounds
+        q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
+        span = torch.clamp(q_hi - q_lo, min=1e-3)
+        pad = 0.10 * span + 1e-2
+        origin = q_lo - pad
+        extent = span + 2.0 * pad
         width = float(extent.max().item())
         h = width / (G - 1)
         inv_h = 1.0 / h
 
         if dev.type == "cpu" and not return_grid and Y.dtype == torch.float32:
             from ._cpu import Mesh3D
-            mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt)
+            mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt, drop_outside=True)
             grad_rep, Z_part = mesh_cpu.repulsion(h, core, beta_rep)
             return grad_rep, Z_part, h, None
 
         if dev.type == "cpu":
             from ._cpu import Mesh3D
-            mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt)
+            mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt, drop_outside=True)
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             rho_pad[:G, :G, :G] = torch.from_numpy(mesh_cpu.grid)
         else:
-            idx, wts, _ = _trilinear_indices_weights(Y, origin, inv_h, G)
+            idx, wts, d2_out = _trilinear_indices_weights(Y, origin, inv_h, G)
+            in_box = (d2_out <= 0.0).to(torch.float32)
+            m_in = (mass_pt * in_box) if mass_pt is not None else in_box
             grid_flat = torch.zeros(G * G * G, device=dev, dtype=torch.float32)
             for c in range(8):
-                grid_flat.scatter_add_(0, idx[c], wts[c] * mass_pt if mass_pt is not None else wts[c])
+                grid_flat.scatter_add_(0, idx[c], wts[c] * m_in)
             rho_pad = torch.zeros((G2, G2, G2), device=dev, dtype=torch.float32)
             rho_pad[:G, :G, :G] = grid_flat.view(G, G, G)
             del grid_flat
@@ -277,9 +318,15 @@ def _fft_cauchy_repulsion_3d_impl(
             fx_i = _trilinear_gather(Fx_grid.reshape(-1), idx, wts)
             fy_i = _trilinear_gather(Fy_grid.reshape(-1), idx, wts)
             fz_i = _trilinear_gather(Fz_grid.reshape(-1), idx, wts)
+            decay_phi = 1.0 / (1.0 + d2_out)
+            decay_grad = decay_phi * torch.sqrt(decay_phi)
+            phi_in = phi_i * m_in
+            fx_i = fx_i * decay_grad
+            fy_i = fy_i * decay_grad
+            fz_i = fz_i * decay_grad
             if mass_pt is not None:
-                phi_i = phi_i * mass_pt; fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
-            Z_part = float(torch.clamp(phi_i.sum(), min=1e-12).item())
+                fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt; fz_i = fz_i * mass_pt
+            Z_part = max(float(phi_in.sum().item()), 1e-12)
             scale = -4.0 * beta_rep / Z_part
             grad_rep = torch.stack([fx_i * scale, fy_i * scale, fz_i * scale], dim=1)
 
@@ -297,15 +344,13 @@ def _fft_cauchy_repulsion_3d_impl(
             }
             return grad_rep, Z_part, h, grid_state
     return grad_rep, Z_part, h, None
-
-
 def fft_cauchy_repulsion_3d(
     Y: torch.Tensor,
     grid_size: int | None = None,
     beta_rep: float = 1.0,
     return_grid: bool = False,
     mass_pt: torch.Tensor | None = None,
-    core: bool = True,
+    core: bool = False,
     step_size: float = 0.0,
 ) -> tuple[torch.Tensor, float] | tuple[torch.Tensor, float, dict]:
     """3D FFT particle-mesh Cauchy repulsion on a fixed grid."""

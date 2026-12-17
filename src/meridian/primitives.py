@@ -364,6 +364,122 @@ def symmetrize_knn_edges(
     return edge_src, edge_dst, edge_w
 
 
+def calibrate_hybrid_affinities(
+    knn_idx: torch.Tensor,
+    knn_dists: torch.Tensor,
+    k_local: int = 15,
+    perplexity: float | None = None,
+    mix: float = 0.5,
+    valid: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Multi-scale local affinity graph: 50/50 blend of Shannon-entropy Gaussian
+    kernel over the full k-NN shell and sharp fuzzy exponential over the nearest
+    k_local neighbors, symmetrized to an exact probability matrix sum(P_ij) = 1.
+
+    Returns (edge_src, edge_dst, edge_w, sigma_local).
+    """
+    N, k_all = knn_dists.shape
+    dev = knn_dists.device
+    if k_all == 0:
+        empty_i = torch.empty(0, device=dev, dtype=torch.long)
+        empty_w = torch.empty(0, device=dev, dtype=torch.float32)
+        return empty_i, empty_i, empty_w, torch.ones(N, device=dev, dtype=torch.float32)
+
+    kl = min(int(k_local), k_all)
+    perp = float(2 * kl) if perplexity is None else float(perplexity)
+
+    with torch.no_grad():
+        # 1. Sharp local fuzzy kernel on top k_local neighbors (also provides sigma_local for OOD/transform)
+        v_loc = valid[:, :kl] if valid is not None else None
+        _, sigma_loc, p_loc_raw = calibrate_local_affinities(knn_dists[:, :kl], valid=v_loc)
+        p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
+
+        # 2. Smooth Shannon-entropy Gaussian kernel over the full k_all neighborhood shell
+        d2 = knn_dists.square()
+        if valid is None:
+            target_h: float | torch.Tensor = math.log(min(perp, max(2.0, 0.5 * k_all)))
+            d2_hi = d2[:, -1:].clamp_min(1e-24)
+            lo = (d2_hi * 1e-12).clamp_min(1e-30)
+            hi = d2_hi * 10.0
+            for _ in range(6):
+                p = torch.softmax(-d2 / hi, dim=1)
+                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+                hi = torch.where(h < target_h, hi * 4.0, hi)
+            for _ in range(20):
+                mid = 0.5 * (lo + hi)
+                p = torch.softmax(-d2 / mid, dim=1)
+                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+                lo = torch.where(h < target_h, mid, lo)
+                hi = torch.where(h >= target_h, mid, hi)
+            p_gauss = torch.softmax(-d2 / (0.5 * (lo + hi)), dim=1)
+        else:
+            deg = valid.sum(dim=1, keepdim=True).float()
+            target_h = torch.log(torch.clamp(0.5 * deg, min=1.0, max=perp))
+            d2_max = (torch.where(valid, d2, torch.zeros_like(d2))).max(dim=1, keepdim=True).values.clamp_min(1e-24)
+            lo = (d2_max * 1e-12).clamp_min(1e-30)
+            hi = d2_max * 10.0
+            has = deg > 1.0
+            for _ in range(6):
+                logits = torch.where(valid, -d2 / hi, torch.full_like(d2, -1e9))
+                p = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
+                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+                hi = torch.where(has & (h < target_h), hi * 4.0, hi)
+            for _ in range(20):
+                mid = 0.5 * (lo + hi)
+                logits = torch.where(valid, -d2 / mid, torch.full_like(d2, -1e9))
+                p = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
+                h = -(p * torch.log(p.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+                lo = torch.where(has & (h < target_h), mid, lo)
+                hi = torch.where(has & (h >= target_h), mid, hi)
+            logits = torch.where(valid, -d2 / (0.5 * (lo + hi)), torch.full_like(d2, -1e9))
+            p_g = torch.softmax(logits, dim=1) * valid.to(d2.dtype)
+            p_gauss = p_g / p_g.sum(dim=1, keepdim=True).clamp_min(1e-12)
+
+        p_comb = (1.0 - mix) * p_gauss
+        p_comb[:, :kl] = p_comb[:, :kl] + mix * p_loc
+
+        src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k_all).reshape(-1)
+        dst = knn_idx.reshape(-1)
+        w = p_comb.reshape(-1)
+        if valid is not None:
+            mask = valid.reshape(-1) & (src != dst)
+            src, dst, w = src[mask], dst[mask], w[mask]
+            if src.numel() == 0:
+                empty_i = torch.empty(0, device=dev, dtype=torch.long)
+                empty_w = torch.empty(0, device=dev, dtype=torch.float32)
+                return empty_i, empty_i, empty_w, sigma_loc
+
+        u = torch.minimum(src, dst)
+        v = torch.maximum(src, dst)
+        keys = u * N + v
+        order = torch.argsort(keys)
+        keys_s = keys[order]
+        u_s = u[order]
+        v_s = v[order]
+        w_s = w[order]
+
+        same_next = torch.zeros(keys_s.shape[0], device=dev, dtype=torch.bool)
+        same_next[:-1] = keys_s[:-1] == keys_s[1:]
+        same_prev = torch.zeros_like(same_next)
+        same_prev[1:] = same_next[:-1]
+
+        w_merged = w_s.clone()
+        idx_dup = torch.nonzero(same_next, as_tuple=False).squeeze(1)
+        if idx_dup.numel() > 0:
+            w_merged[idx_dup] = w_s[idx_dup] + w_s[idx_dup + 1]
+
+        keep = ~same_prev
+        u_u = u_s[keep]
+        v_u = v_s[keep]
+        w_u = w_merged[keep]
+
+        edge_src = torch.cat([u_u, v_u], dim=0)
+        edge_dst = torch.cat([v_u, u_u], dim=0)
+        edge_w = torch.cat([w_u, w_u], dim=0)
+        edge_w = edge_w / edge_w.sum().clamp_min(1e-12)
+    return edge_src, edge_dst, edge_w, sigma_loc
+
+
 # ---------------------------------------------------------------------------
 # 3. Mass-Weighted Rank-2 Gram Initialization (PCA / Burer-Monteiro)
 # ---------------------------------------------------------------------------
@@ -453,6 +569,31 @@ _OFFS_CACHE_2D: dict[tuple[int, str], torch.Tensor] = {}
 _RHO_TLS_2D = threading.local()
 
 
+def robust_quantile_bounds(Y: torch.Tensor, q: float = 0.001) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-axis robust [q, 1-q] order-statistic bounds without torch.quantile's 16.7M limit."""
+    N = Y.shape[0]
+    if N < 16:
+        return Y.amin(dim=0), Y.amax(dim=0)
+    if Y.device.type == "cpu" and Y.dtype == torch.float32 and Y.shape[1] in (2, 3):
+        if Y.shape[1] == 2:
+            from ._cpu import mesh_limits
+            lim = mesh_limits(Y, q=q)
+            return lim[0], lim[1]
+        from ._cpu import mesh_limits_3d
+        lim = mesh_limits_3d(Y, q=q)
+        return lim[0], lim[1]
+    rank = q * (N - 1)
+    idx0 = int(math.floor(rank))
+    frac = float(rank - idx0)
+    k_lo1 = max(1, min(N, idx0 + 1))
+    k_lo2 = max(1, min(N, idx0 + 2))
+    k_hi1 = max(1, min(N, N - idx0))
+    k_hi2 = max(1, min(N, N - idx0 - 1))
+    lo = (1.0 - frac) * torch.kthvalue(Y, k_lo1, dim=0).values + frac * torch.kthvalue(Y, k_lo2, dim=0).values
+    hi = (1.0 - frac) * torch.kthvalue(Y, k_hi1, dim=0).values + frac * torch.kthvalue(Y, k_hi2, dim=0).values
+    return lo, hi
+
+
 def fft_cauchy_repulsion_2d(
     Y: torch.Tensor,
     grid_size: int = 256,
@@ -462,12 +603,18 @@ def fft_cauchy_repulsion_2d(
     core: bool = False,
     step_size: float = 0.0,
     width_hint: float | None = None,
+    box_cache: dict | None = None,
+    refresh_box: bool = True,
+    exact_small: bool = False,
 ) -> tuple[torch.Tensor, float] | tuple[torch.Tensor, float, dict]:
-    """2D FFT particle-mesh Cauchy repulsion on an exact bounding box and fixed grid.
+    """2D particle-mesh Cauchy repulsion on a robust quantile bulk-support domain.
 
-    Every point lies strictly inside the padded bounding box [ymin - pad, ymax + pad],
-    so no tail-trimming cutoff or out-of-bounds decay patch is needed, and the grid
-    resolution G is held fixed across epochs and frozen-grid evaluation.
+    When exact_small=True on CUDA for N <= 3072 (pure Cauchy mode, no frozen grid
+    requested), evaluates exact O(N^2) pairwise Cauchy repulsion via GEMM. Otherwise,
+    defines the FFT mesh over the robust bulk domain [q_0.001, q_0.999] with 14%
+    margin (exact [min, max] for N < 16) so extreme heavy-tailed outliers never
+    crush grid resolution; rare out-of-box points are excluded from grid deposition
+    and experience smooth C^0 far-field damping (1 + d_out^2)^(-3/2).
     """
     N = Y.shape[0]
     dev = Y.device
@@ -475,17 +622,44 @@ def fft_cauchy_repulsion_2d(
     G2 = 2 * G
 
     with torch.no_grad():
-        ymin = Y.min(dim=0).values
-        ymax = Y.max(dim=0).values
-        span = torch.clamp(ymax - ymin, min=1e-3)
-        pad = 0.08 * span + 1e-2
-        origin = ymin - pad
-        extent = span + 2.0 * pad
+        if exact_small and dev.type == "cuda" and not return_grid and not core and mass_pt is None and N <= 3072:
+            yn = (Y * Y).sum(dim=1)
+            r2 = (yn.unsqueeze(1) + yn.unsqueeze(0) - 2.0 * (Y @ Y.T)).clamp_min_(0.0)
+            K = 1.0 / (1.0 + r2)
+            K.fill_diagonal_(0.0)
+            z_t = K.sum().clamp_min(1e-12)
+            dK = K * K
+            F = dK.sum(dim=1, keepdim=True) * Y - (dK @ Y)
+            scale_t = (-4.0 * beta_rep) / z_t
+            return F * scale_t, z_t
 
         if dev.type == "cuda" and not return_grid:
-            width_t = extent.max()
-            h = width_t / float(G - 1)
-            inv_h = float(G - 1) / width_t
+            if refresh_box or box_cache is None or "origin" not in box_cache:
+                q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
+                span = torch.clamp(q_hi - q_lo, min=1e-3)
+                pad = 0.14 * span + 1e-2
+                origin = (q_lo - pad).contiguous()
+                width_t = (span + 2.0 * pad).max()
+                h = width_t / float(G - 1)
+                inv_h = (float(G - 1) / width_t).contiguous()
+                if box_cache is not None:
+                    box_cache["origin"] = origin
+                    box_cache["h"] = h
+                    box_cache["inv_h"] = inv_h
+                    box_cache["G"] = G
+            elif box_cache.get("G") != G:
+                origin = box_cache["origin"]
+                width_t = box_cache["h"] * float(box_cache["G"] - 1)
+                h = width_t / float(G - 1)
+                inv_h = (float(G - 1) / width_t).contiguous()
+                box_cache["h"] = h
+                box_cache["inv_h"] = inv_h
+                box_cache["G"] = G
+            else:
+                origin = box_cache["origin"]
+                h = box_cache["h"]
+                inv_h = box_cache["inv_h"]
+
             from ._opt_cuda import cic_scatter_2d_cuda, cic_gather_2d_cuda
             rkey = (G2, str(dev))
             cache = getattr(_RHO_TLS_2D, "buf", None)
@@ -498,21 +672,21 @@ def fft_cauchy_repulsion_2d(
                 cache[rkey] = rho_pad
             rho_pad.zero_()
             Y_c = Y.contiguous()
-            orig_c = origin.contiguous()
-            used_fused = cic_scatter_2d_cuda(Y_c, orig_c, inv_h, mass_pt, rho_pad, G)
+            used_fused = cic_scatter_2d_cuda(Y_c, origin, inv_h, mass_pt, rho_pad, G)
             if not used_fused:
-                u = torch.clamp((Y[:, 0] - origin[0]) * inv_h, 0.0, G - 1.0001)
-                v = torch.clamp((Y[:, 1] - origin[1]) * inv_h, 0.0, G - 1.0001)
+                top = G - 1.0001
+                u_raw = (Y[:, 0] - origin[0]) * inv_h
+                v_raw = (Y[:, 1] - origin[1]) * inv_h
+                in_box = (u_raw >= 0.0) & (u_raw <= top) & (v_raw >= 0.0) & (v_raw <= top)
+                u = torch.clamp(u_raw, 0.0, top)
+                v = torch.clamp(v_raw, 0.0, top)
                 ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
                 w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
                 grid_flat = torch.zeros(G * G, device=dev, dtype=torch.float32)
                 idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
-                if mass_pt is not None:
-                    grid_flat.scatter_add_(0, idx00, w00 * mass_pt); grid_flat.scatter_add_(0, idx10, w10 * mass_pt)
-                    grid_flat.scatter_add_(0, idx01, w01 * mass_pt); grid_flat.scatter_add_(0, idx11, w11 * mass_pt)
-                else:
-                    grid_flat.scatter_add_(0, idx00, w00); grid_flat.scatter_add_(0, idx10, w10)
-                    grid_flat.scatter_add_(0, idx01, w01); grid_flat.scatter_add_(0, idx11, w11)
+                m_in = (mass_pt * in_box.to(torch.float32)) if mass_pt is not None else in_box.to(torch.float32)
+                grid_flat.scatter_add_(0, idx00, w00 * m_in); grid_flat.scatter_add_(0, idx10, w10 * m_in)
+                grid_flat.scatter_add_(0, idx01, w01 * m_in); grid_flat.scatter_add_(0, idx11, w11 * m_in)
                 rho_pad[:G, :G] = grid_flat.view(G, G)
             rho_fft = torch.fft.rfft2(rho_pad)
             okey = (G, str(dev))
@@ -528,46 +702,53 @@ def fft_cauchy_repulsion_2d(
             dK = (K / (h * h + r2)) if core else (K * K)
             ker_fft = torch.fft.rfft2(torch.stack([K, dx * dK, dy * dK], dim=0))
             pw = (rho_fft.real.square() + rho_fft.imag.square()) * ker_fft[0].real
-            z_t = (2.0 * pw.sum() - pw[:, 0].sum() - pw[:, G].sum()) / float(G2 * G2)
-            z_t = z_t.clamp_min(1e-12)
+            z_t = ((2.0 * pw.sum() - pw[:, 0].sum() - pw[:, G].sum()) / float(G2 * G2)).clamp_min(1e-12)
             F_grid = torch.fft.irfft2(rho_fft.unsqueeze(0) * ker_fft[1:], s=(G2, G2))[:, :G, :G].contiguous()
             scale_t = (-4.0 * beta_rep) / z_t
             if not isinstance(scale_t, torch.Tensor):
                 scale_t = torch.tensor(scale_t, device=dev, dtype=torch.float32)
             if used_fused:
                 grad_rep = torch.empty_like(Y_c)
-                cic_gather_2d_cuda(Y_c, orig_c, inv_h, mass_pt, F_grid[0].contiguous(), F_grid[1].contiguous(), scale_t, grad_rep, G)
+                cic_gather_2d_cuda(Y_c, origin, inv_h, mass_pt, F_grid[0].contiguous(), F_grid[1].contiguous(), scale_t, grad_rep, G)
                 return grad_rep, z_t
             Fx_flat = F_grid[0].reshape(-1); Fy_flat = F_grid[1].reshape(-1)
             fx_i = w00 * Fx_flat[idx00] + w10 * Fx_flat[idx10] + w01 * Fx_flat[idx01] + w11 * Fx_flat[idx11]
             fy_i = w00 * Fy_flat[idx00] + w10 * Fy_flat[idx10] + w01 * Fy_flat[idx01] + w11 * Fy_flat[idx11]
+            d2_out = ((u_raw - u).square() + (v_raw - v).square()) * (h * h)
+            decay = torch.pow(1.0 + d2_out, -1.5)
             if mass_pt is not None:
-                fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt
-            return torch.stack([fx_i * scale_t, fy_i * scale_t], dim=1), z_t
+                decay = decay * mass_pt
+            return torch.stack([fx_i * decay * scale_t, fy_i * decay * scale_t], dim=1), z_t
 
+        q_lo, q_hi = robust_quantile_bounds(Y, q=0.001)
+        span = torch.clamp(q_hi - q_lo, min=1e-3)
+        pad = 0.14 * span + 1e-2
+        origin = q_lo - pad
+        extent = span + 2.0 * pad
         width = float(extent.max().item())
         h = width / (G - 1)
         inv_h = 1.0 / h
 
         if dev.type == "cpu":
             from ._cpu import Mesh
-            interpolator = Mesh(Y, origin, inv_h, G, mass_pt)
+            interpolator = Mesh(Y, origin, inv_h, G, mass_pt, drop_outside=True)
             if not return_grid and Y.dtype == torch.float32:
                 return interpolator.repulsion(h, core, beta_rep)
             rho_pad = interpolator.grid
         else:
-            u = torch.clamp((Y[:, 0] - origin[0]) * inv_h, 0.0, G - 1.0001)
-            v = torch.clamp((Y[:, 1] - origin[1]) * inv_h, 0.0, G - 1.0001)
+            top = G - 1.0001
+            u_raw = (Y[:, 0] - origin[0]) * inv_h
+            v_raw = (Y[:, 1] - origin[1]) * inv_h
+            in_box = (u_raw >= 0.0) & (u_raw <= top) & (v_raw >= 0.0) & (v_raw <= top)
+            u = torch.clamp(u_raw, 0.0, top)
+            v = torch.clamp(v_raw, 0.0, top)
             ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
             w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
             grid_flat = torch.zeros(G * G, device=dev, dtype=torch.float32)
             idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
-            if mass_pt is not None:
-                grid_flat.scatter_add_(0, idx00, w00 * mass_pt); grid_flat.scatter_add_(0, idx10, w10 * mass_pt)
-                grid_flat.scatter_add_(0, idx01, w01 * mass_pt); grid_flat.scatter_add_(0, idx11, w11 * mass_pt)
-            else:
-                grid_flat.scatter_add_(0, idx00, w00); grid_flat.scatter_add_(0, idx10, w10)
-                grid_flat.scatter_add_(0, idx01, w01); grid_flat.scatter_add_(0, idx11, w11)
+            m_in = (mass_pt * in_box.to(torch.float32)) if mass_pt is not None else in_box.to(torch.float32)
+            grid_flat.scatter_add_(0, idx00, w00 * m_in); grid_flat.scatter_add_(0, idx10, w10 * m_in)
+            grid_flat.scatter_add_(0, idx01, w01 * m_in); grid_flat.scatter_add_(0, idx11, w11 * m_in)
             rho_pad = torch.zeros((G2, G2), device=dev, dtype=torch.float32)
             rho_pad[:G, :G] = grid_flat.view(G, G)
 
@@ -597,9 +778,16 @@ def fft_cauchy_repulsion_2d(
             phi_i = w00 * Phi_flat[idx00] + w10 * Phi_flat[idx10] + w01 * Phi_flat[idx01] + w11 * Phi_flat[idx11]
             fx_i = w00 * Fx_flat[idx00] + w10 * Fx_flat[idx10] + w01 * Fx_flat[idx01] + w11 * Fx_flat[idx11]
             fy_i = w00 * Fy_flat[idx00] + w10 * Fy_flat[idx10] + w01 * Fy_flat[idx01] + w11 * Fy_flat[idx11]
+            d2_out = ((u_raw - u).square() + (v_raw - v).square()) * (h * h)
+            decay_phi = 1.0 / (1.0 + d2_out)
+            decay_grad = decay_phi * torch.sqrt(decay_phi)
+            # Exact Parseval identity: Z_part = <rho, rho * K> over in-box particles
+            phi_in = phi_i * m_in
+            fx_i = fx_i * decay_grad
+            fy_i = fy_i * decay_grad
             if mass_pt is not None:
-                phi_i = phi_i * mass_pt; fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt
-            Z_part = float(torch.clamp(phi_i.sum(), min=1e-12).item())
+                fx_i = fx_i * mass_pt; fy_i = fy_i * mass_pt
+            Z_part = max(float(phi_in.sum().item()), 1e-12)
             scale = -4.0 * beta_rep / Z_part
             grad_rep = torch.stack([fx_i * scale, fy_i * scale], dim=1)
 
@@ -616,8 +804,6 @@ def fft_cauchy_repulsion_2d(
             return grad_rep, Z_part, grid_state
 
     return grad_rep, Z_part
-
-
 def eval_frozen_repulsion_grid(
     y: torch.Tensor,
     grid_state: dict,

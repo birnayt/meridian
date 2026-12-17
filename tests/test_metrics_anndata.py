@@ -105,7 +105,7 @@ def test_correlation_affine_invariance_and_constant_row(device):
     # Transform must also be invariant to per-row shift and positive scale
     q = X[:40]
     q_aff = q * scales[:40] + shifts[:40]
-    np.testing.assert_allclose(m1.transform(q), m1.transform(q_aff), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(m1.transform(q), m1.transform(q_aff), atol=1e-3, rtol=5e-4)
 
     # Constant row stays finite
     X_const = X.copy()

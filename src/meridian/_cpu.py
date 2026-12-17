@@ -184,11 +184,11 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
 
 
 @njit(cache=True, parallel=True)
-def _attraction(y, offsets, indices, weights):
+def _attraction(y, offsets, indices, weights, c_tail):
     """Same Cauchy and pseudo-Huber force as the tensor implementation."""
     out = np.empty_like(y)
     one = np.float32(1.0)
-    tail = np.float32(0.01)
+    tail = np.float32(c_tail)
     for i in prange(len(y)):
         x0, y0 = y[i]
         fx, fy = np.float32(0), np.float32(0)
@@ -205,11 +205,11 @@ def _attraction(y, offsets, indices, weights):
 
 
 @njit(cache=True, parallel=True)
-def _attraction_3d(y, offsets, indices, weights):
+def _attraction_3d(y, offsets, indices, weights, c_tail):
     """3D Cauchy and pseudo-Huber attraction matching the tensor implementation."""
     out = np.empty_like(y)
     one = np.float32(1.0)
-    tail = np.float32(0.01)
+    tail = np.float32(c_tail)
     for i in prange(len(y)):
         x0, y0, z0 = y[i, 0], y[i, 1], y[i, 2]
         fx = fy = fz = np.float32(0)
@@ -225,6 +225,38 @@ def _attraction_3d(y, offsets, indices, weights):
             fz += c * dz
         out[i, 0], out[i, 1], out[i, 2] = fx, fy, fz
     return out
+
+
+@njit(cache=True, parallel=True)
+def _attraction_and_cauchy_p3m_3d(y, offsets, indices, weights, att_scale, c_tail, rep_scale, h2):
+    """Fused 3D attraction + exact sub-voxel Cauchy P3M correction in one CSR pass."""
+    att = np.empty_like(y)
+    p3m = np.empty_like(y)
+    one = np.float32(1.0)
+    tail = np.float32(c_tail)
+    for i in prange(len(y)):
+        x0, y0, z0 = y[i, 0], y[i, 1], y[i, 2]
+        ax = ay = az = np.float32(0)
+        rx = ry = rz = np.float32(0)
+        for j in range(offsets[i], offsets[i + 1]):
+            other = indices[j]
+            dx = x0 - y[other, 0]
+            dy = y0 - y[other, 1]
+            dz = z0 - y[other, 2]
+            r2 = dx * dx + dy * dy + dz * dz
+            inv = one / (one + r2)
+            ca = weights[j] * (inv + tail * np.sqrt(inv))
+            ax += ca * dx
+            ay += ca * dy
+            az += ca * dz
+            invh = one / (one + h2 + r2)
+            ksub = inv * inv - invh * invh
+            rx += ksub * dx
+            ry += ksub * dy
+            rz += ksub * dz
+        att[i, 0], att[i, 1], att[i, 2] = ax * att_scale, ay * att_scale, az * att_scale
+        p3m[i, 0], p3m[i, 1], p3m[i, 2] = rx * rep_scale, ry * rep_scale, rz * rep_scale
+    return att, p3m
 
 
 @njit(cache=True, parallel=True)
@@ -270,9 +302,21 @@ class Attraction:
         graph = csr_matrix((weight.numpy(), (src.numpy(), dst.numpy())), shape=(n, n))
         self.arrays = graph.indptr, graph.indices, graph.data
 
-    def __call__(self, y, scale):
+    def __call__(self, y, scale, c_tail: float = 0.01):
         fn = _attraction if y.shape[1] == 2 else _attraction_3d
-        return torch.from_numpy(_compute(fn, y.numpy(), *self.arrays)).mul_(scale)
+        return torch.from_numpy(_compute(fn, y.numpy(), *self.arrays, np.float32(c_tail))).mul_(scale)
+
+    def with_cauchy_p3m_3d(self, y, att_scale, c_tail, rep_scale, h):
+        att, p3m = _compute(
+            _attraction_and_cauchy_p3m_3d,
+            y.numpy(),
+            *self.arrays,
+            np.float32(att_scale),
+            np.float32(c_tail),
+            np.float32(rep_scale),
+            np.float32(h * h),
+        )
+        return torch.from_numpy(att), torch.from_numpy(p3m)
 
     def with_p3m_3d(self, y, att_scale, rep_scale, h, eps_sub, mass=None):
         has_mass = mass is not None
@@ -641,9 +685,9 @@ class MacroForce:
 
 
 @njit(cache=True, parallel=True)
-def _mesh_limits(y):
-    """Linear 0.05th and 99.95th percentiles, using four tiny tail heaps."""
-    rank = (len(y) - 1) / 2000.0
+def _mesh_limits(y, q):
+    """Linear q and 1-q percentiles, using four tiny tail heaps."""
+    rank = (len(y) - 1) * q
     k = int(rank) + 2
     frac = rank - int(rank)
     limits = np.empty((2, 2), dtype=np.float32)
@@ -664,15 +708,13 @@ def _mesh_limits(y):
                     heap[p] = heap[child]
                     p = child
                 heap[p] = val
-        # The largest two entries of a max heap are the root and its
-        # larger child; these bracket the requested fractional rank.
         lower = max(heap[1], heap[2]) if k > 2 else heap[1]
         limits[t // 2, axis] = sign * ((1 - frac) * lower + frac * heap[0])
     return limits
 
 
-def mesh_limits(y):
-    return torch.from_numpy(_compute(_mesh_limits, y.numpy()))
+def mesh_limits(y, q: float = 0.0005):
+    return torch.from_numpy(_compute(_mesh_limits, y.numpy(), float(q)))
 
 
 @njit(inline='always')
@@ -680,29 +722,39 @@ def _weights(point, origin, inv_h, size):
     one, zero = np.float32(1), np.float32(0)
     top = np.float32(size - 1.0001)
     x, y = (point[0]-origin[0])*inv_h, (point[1]-origin[1])*inv_h
+    in_box = (x >= zero) and (x <= top) and (y >= zero) and (y <= top)
     u, v = max(zero, min(x, top)), max(zero, min(y, top))
     i, j = int(u), int(v)
     fx, fy = u - np.float32(i), v - np.float32(j)
-    denom = one + ((x-u)*(x-u) + (y-v)*(y-v)) / (inv_h*inv_h)
-    return i, j, (one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy, one / denom
+    inv_d = one / (one + ((x-u)*(x-u) + (y-v)*(y-v)) / (inv_h*inv_h))
+    decay = inv_d * np.sqrt(inv_d)
+    return i, j, (one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy, decay, in_box
 
 
 @njit(cache=True)
-def _mass_grid(y, origin, inv_h, mass, grid):
+def _mass_grid(y, origin, inv_h, mass, grid, drop_outside):
+    m2_in = np.float64(0.0)
+    g = grid.shape[0] // 2
     for p in range(len(y)):
-        i, j, a, b, c, d, _ = _weights(y[p], origin, inv_h, grid.shape[0] // 2)
+        i, j, a, b, c, d, _, in_box = _weights(y[p], origin, inv_h, g)
+        if drop_outside and not in_box:
+            continue
         m = mass[p]
+        m2_in += float(m) * float(m)
         grid[i, j] += a*m
         grid[i+1, j] += b*m
         grid[i, j+1] += c*m
         grid[i+1, j+1] += d*m
+    return m2_in
 
 
 @njit(cache=True, parallel=True)
-def _field_at_points(y, origin, inv_h, mass, fx, fy):
+def _field_at_points(y, origin, inv_h, mass, fx, fy, far_cauchy):
     out = np.empty_like(y)
     for p in prange(len(y)):
-        i, j, a, b, c, d, decay = _weights(y[p], origin, inv_h, fx.shape[0])
+        i, j, a, b, c, d, decay, _ = _weights(y[p], origin, inv_h, fx.shape[0])
+        if not far_cauchy:
+            decay = np.float32(float(decay) ** (2.0 / 3.0))
         scale = decay * mass[p]
         out[p, 0] = scale*(a*fx[i,j] + b*fx[i+1,j] + c*fx[i,j+1] + d*fx[i+1,j+1])
         out[p, 1] = scale*(a*fy[i,j] + b*fy[i+1,j] + c*fy[i,j+1] + d*fy[i+1,j+1])
@@ -754,12 +806,13 @@ def _multiply_fields(density, potential, force):
 
 class Mesh:
     """Stream bilinear scatter and interpolation without n-by-4 temporaries."""
-    def __init__(self, y, origin, inv_h, size, mass):
+    def __init__(self, y, origin, inv_h, size, mass, drop_outside: bool = False):
         if mass is None:
             mass = y.new_ones(len(y))
         self.points = y.numpy(), origin.numpy(), np.float32(inv_h), mass.numpy()
+        self.drop_outside = bool(drop_outside)
         self.grid = y.new_zeros((2*size, 2*size))
-        _mass_grid(*self.points, self.grid.numpy())
+        _mass_grid(*self.points, self.grid.numpy(), self.drop_outside)
 
     def repulsion(self, h, core, beta):
         """Return the linear convolution on the unpadded square only.
@@ -782,7 +835,7 @@ class Mesh:
         total = max(float(energy.sum() / self.grid.numel()), 1e-6)
         fields = fft.ifft(spectra, axis=1, workers=workers, overwrite_x=True)[:, :g]
         fx, fy = fft.irfft(fields, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
-        force = _compute(_field_at_points, *self.points, fx, fy)
+        force = _compute(_field_at_points, *self.points, fx, fy, self.drop_outside)
         return torch.from_numpy(force).mul_(-4 * beta / total), total
 
     def gather(self, potential, fx, fy, beta):
@@ -790,7 +843,7 @@ class Mesh:
         # equals the dot product of the mass and potential grids.
         g = len(potential)
         total = max(float((self.grid[:g, :g] * potential).sum()), 1e-6)
-        force = _compute(_field_at_points, *self.points, fx.numpy(), fy.numpy())
+        force = _compute(_field_at_points, *self.points, fx.numpy(), fy.numpy(), self.drop_outside)
         return torch.from_numpy(force).mul_(-4 * beta / total), total
 
 
@@ -863,9 +916,9 @@ def _pair_scale2_3d(y, w, total, d2, vals, wts):
 
 
 @njit(cache=True, parallel=True)
-def _mesh_limits_3d(y):
-    """Linear 0.05th and 99.95th percentiles on all 3 axes using six tail heaps."""
-    rank = (len(y) - 1) / 2000.0
+def _mesh_limits_3d(y, q):
+    """Linear q and 1-q percentiles on all 3 axes using six tail heaps."""
+    rank = (len(y) - 1) * q
     k = int(rank) + 2
     frac = rank - int(rank)
     limits = np.empty((2, 3), dtype=np.float32)
@@ -891,8 +944,8 @@ def _mesh_limits_3d(y):
     return limits
 
 
-def mesh_limits_3d(y):
-    return torch.from_numpy(_compute(_mesh_limits_3d, y.numpy()))
+def mesh_limits_3d(y, q: float = 0.0005):
+    return torch.from_numpy(_compute(_mesh_limits_3d, y.numpy(), float(q)))
 
 
 @njit(inline='always')
@@ -902,22 +955,28 @@ def _weights_3d(point, origin, inv_h, size):
     x = (point[0] - origin[0]) * inv_h
     y = (point[1] - origin[1]) * inv_h
     z = (point[2] - origin[2]) * inv_h
+    in_box = (x >= zero) and (x <= top) and (y >= zero) and (y <= top) and (z >= zero) and (z <= top)
     u = max(zero, min(x, top))
     v = max(zero, min(y, top))
     w = max(zero, min(z, top))
     ix, iy, iz = int(u), int(v), int(w)
     fx, fy, fz = u - np.float32(ix), v - np.float32(iy), w - np.float32(iz)
     ox, oy, oz = one - fx, one - fy, one - fz
-    denom = one + ((x - u)*(x - u) + (y - v)*(y - v) + (z - w)*(z - w)) / (inv_h * inv_h)
-    return ix, iy, iz, ox, fx, oy, fy, oz, fz, one / denom
+    inv_d = one / (one + ((x - u)*(x - u) + (y - v)*(y - v) + (z - w)*(z - w)) / (inv_h * inv_h))
+    decay = inv_d * np.sqrt(inv_d)
+    return ix, iy, iz, ox, fx, oy, fy, oz, fz, decay, in_box
 
 
 @njit(cache=True)
-def _mass_grid_3d(y, origin, inv_h, mass, grid):
+def _mass_grid_3d(y, origin, inv_h, mass, grid, drop_outside):
+    m2_in = np.float64(0.0)
     g = grid.shape[0]
     for p in range(len(y)):
-        ix, iy, iz, ox, fx, oy, fy, oz, fz, _ = _weights_3d(y[p], origin, inv_h, g)
+        ix, iy, iz, ox, fx, oy, fy, oz, fz, _, in_box = _weights_3d(y[p], origin, inv_h, g)
+        if drop_outside and not in_box:
+            continue
         m = mass[p]
+        m2_in += float(m) * float(m)
         m_ox = m * ox
         m_fx = m * fx
         w00 = m_ox * oy
@@ -932,6 +991,7 @@ def _mass_grid_3d(y, origin, inv_h, mass, grid):
         grid[ix+1, iy,   iz+1] += w10 * fz
         grid[ix+1, iy+1, iz]   += w11 * oz
         grid[ix+1, iy+1, iz+1] += w11 * fz
+    return m2_in
 
 
 @njit(cache=True, parallel=True)
@@ -939,7 +999,7 @@ def _field_at_points_3d(y, origin, inv_h, mass, fx_g, fy_g, fz_g):
     out = np.empty_like(y)
     g = fx_g.shape[0]
     for p in prange(len(y)):
-        ix, iy, iz, ox, fx, oy, fy, oz, fz, decay = _weights_3d(y[p], origin, inv_h, g)
+        ix, iy, iz, ox, fx, oy, fy, oz, fz, decay, _ = _weights_3d(y[p], origin, inv_h, g)
         w000 = ox * oy * oz
         w001 = ox * oy * fz
         w010 = ox * fy * oz
@@ -1066,13 +1126,13 @@ def _mesh3d_buffers(g: int):
 
 class Mesh3D:
     """Compiled 3D particle-mesh repulsion using octant DCT-I/DST-I, Parseval, MKL forward & pruned inverse 3D FFTs."""
-    def __init__(self, y, origin, inv_h, size, mass):
+    def __init__(self, y, origin, inv_h, size, mass, drop_outside: bool = False):
         if mass is None:
             mass = y.new_ones(len(y))
         self.points = y.numpy(), origin.numpy(), np.float32(inv_h), mass.numpy()
         self.size = int(size)
         self.grid = np.zeros((size, size, size), dtype=np.float32)
-        _mass_grid_3d(*self.points, self.grid)
+        _mass_grid_3d(*self.points, self.grid, bool(drop_outside))
 
     def repulsion(self, h, core, beta):
         from scipy import fft
@@ -1112,165 +1172,160 @@ class Mesh3D:
         return torch.from_numpy(f_pts).mul_(-4.0 * beta / total), total
 
 
+@njit(inline='always')
+def _r_pow_m1_cpu(r, nu):
+    if nu <= np.float32(1.0001):
+        return np.float32(1.0)
+    if nu >= np.float32(1.9999):
+        return r
+    return np.float32(max(float(r), 1e-12) ** (float(nu) - 1.0))
+
+
 @njit(cache=True, parallel=True, fastmath=True)
-def _chart_cpu_2d(y, idx, wts, steps):
-    """Exact Jacobi 2D local chart optimizer (parallel over charts, L1-cache resident)."""
+def _chart_cpu_2d(y, idx, wts, steps, w_iso):
+    """Exact Jacobi 2D local chart optimizer with continuous nu = 1 + w_iso kernel."""
     G, N, k = idx.shape
     frac = np.float32(k) / np.float32(N)
     log_k = np.float32(np.log(float(k)))
+    nu = np.float32(1.0 + w_iso)
+    t_floor = np.float32(0.35 * (1.0 - w_iso))
+    lr_base = np.float32(0.15 + 0.35 * w_iso)
+    att_mult = np.float32(1.0 - 0.5 * w_iso)
+    one = np.float32(1.0)
     for g in prange(G):
-        cx = np.float32(0.0)
-        cy = np.float32(0.0)
+        cx = cy = np.float32(0.0)
         for i in range(N):
-            cx += y[g, i, 0]
-            cy += y[g, i, 1]
-        cx /= np.float32(N)
-        cy /= np.float32(N)
+            cx += y[g, i, 0]; cy += y[g, i, 1]
+        cx /= np.float32(N); cy /= np.float32(N)
         z0x = np.empty(N, dtype=np.float32)
         z0y = np.empty(N, dtype=np.float32)
         r2m = np.float32(0.0)
         for i in range(N):
-            ax = y[g, i, 0] - cx
-            ay = y[g, i, 1] - cy
-            z0x[i] = ax
-            z0y[i] = ay
-            r2m += ax * ax + ay * ay
+            ax = y[g, i, 0] - cx; ay = y[g, i, 1] - cy
+            z0x[i] = ax; z0y[i] = ay; r2m += ax * ax + ay * ay
         log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * frac), 1e-12)))
-        count = np.float32(1.0)
+        count = one
         for t in range(6):
             inv_h2 = np.float32(np.exp(-float(log_h2)))
-            msum = np.float32(0.0)
-            dsum = np.float32(0.0)
+            msum = dsum = np.float32(0.0)
             for i in range(N):
-                xi = z0x[i]
-                yi = z0y[i]
+                xi = z0x[i]; yi = z0y[i]
                 for j in range(N):
                     if j != i:
-                        dx = xi - z0x[j]
-                        dy = yi - z0y[j]
+                        dx = xi - z0x[j]; dy = yi - z0y[j]
                         r = (dx * dx + dy * dy) * inv_h2
-                        q = np.float32(1.0) / (np.float32(1.0) + r * r)
-                        msum += q
-                        dsum += q * (np.float32(1.0) - q)
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        msum += q; dsum += q * (one - q)
             count = max(msum / np.float32(N), np.float32(1e-6))
             err = log_k - np.float32(np.log(float(count)))
             if abs(err) < np.float32(0.02):
                 break
             if t < 5:
-                deriv = max(np.float32(2.0) * (dsum / np.float32(N)) / count, np.float32(0.15))
+                deriv = max(nu * (dsum / np.float32(N)) / count, np.float32(0.15))
                 log_h2 += min(max(err / deriv, np.float32(-2.5)), np.float32(2.5))
         h2 = max(np.float32(np.exp(float(log_h2))), np.float32(1e-12))
         h = np.float32(np.sqrt(float(h2)))
-        inv_h = np.float32(1.0) / h
+        inv_h = one / h
         tether = np.empty(N, dtype=np.float32)
         for i in range(N):
-            xi = z0x[i]
-            yi = z0y[i]
+            xi = z0x[i]; yi = z0y[i]
             ms = np.float32(0.0)
             for j in range(k):
                 t_id = idx[g, i, j]
-                dx = xi - z0x[t_id]
-                dy = yi - z0y[t_id]
+                dx = xi - z0x[t_id]; dy = yi - z0y[t_id]
                 r = (dx * dx + dy * dy) / h2
-                ms += np.float32(1.0) / (np.float32(1.0) + r * r)
-            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - np.float32(1.0), np.float32(0.0))
-            tether[i] = frac / (exc * exc + frac)
+                ms += one / (one + r * _r_pow_m1_cpu(r, nu))
+            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - one, np.float32(0.0))
+            tr = frac / (exc * exc + frac)
+            tether[i] = t_floor + (one - t_floor) * tr
         for i in range(N):
-            z0x[i] *= inv_h
-            z0y[i] *= inv_h
-        zx = z0x.copy()
-        zy = z0y.copy()
-        nx = np.empty(N, dtype=np.float32)
-        ny = np.empty(N, dtype=np.float32)
-        mx = np.zeros(N, dtype=np.float32)
-        my = np.zeros(N, dtype=np.float32)
+            z0x[i] *= inv_h; z0y[i] *= inv_h
+        zx = z0x.copy(); zy = z0y.copy()
+        nx = np.empty(N, dtype=np.float32); ny = np.empty(N, dtype=np.float32)
+        mx = np.zeros(N, dtype=np.float32); my = np.zeros(N, dtype=np.float32)
         vv = np.zeros(N, dtype=np.float32)
-        ax_b = np.empty(N, dtype=np.float32)
-        ay_b = np.empty(N, dtype=np.float32)
-        inv_cnt = np.float32(1.0) / count
+        ax_b = np.empty(N, dtype=np.float32); ay_b = np.empty(N, dtype=np.float32)
+        rpx_b = np.empty(N, dtype=np.float32); rpy_b = np.empty(N, dtype=np.float32)
+        edx_b = np.empty(N, dtype=np.float32); edy_b = np.empty(N, dtype=np.float32)
+        inv_cnt = one / count
         for t in range(steps):
             for i in range(N):
-                ax_b[i] = np.float32(0.0)
-                ay_b[i] = np.float32(0.0)
+                ax_b[i] = np.float32(0.0); ay_b[i] = np.float32(0.0)
             for i in range(N):
-                xi = zx[i]
-                yi = zy[i]
+                xi = zx[i]; yi = zy[i]
                 for j in range(k):
                     tg = idx[g, i, j]
-                    dx = xi - zx[tg]
-                    dy = yi - zy[tg]
+                    dx = xi - zx[tg]; dy = yi - zy[tg]
                     r = dx * dx + dy * dy
-                    w = np.float32(0.5) * wts[g, i, j] * r / (np.float32(1.0) + r * r)
-                    gx = w * dx
-                    gy = w * dy
-                    ax_b[i] += gx
-                    ay_b[i] += gy
-                    ax_b[tg] -= gx
-                    ay_b[tg] -= gy
-            u_s = np.float32(t) / np.float32(steps)
-            lr_s = np.float32(0.5) * (np.float32(1.0) - u_s * u_s)
+                    rp = _r_pow_m1_cpu(r, nu)
+                    w = att_mult * wts[g, i, j] * rp / (one + r * rp)
+                    gx = w * dx; gy = w * dy
+                    ax_b[i] += gx; ay_b[i] += gy
+                    ax_b[tg] -= gx; ay_b[tg] -= gy
+            qtot = np.float32(0.0)
             for i in range(N):
-                xi = zx[i]
-                yi = zy[i]
-                fx = np.float32(0.0)
-                fy = np.float32(0.0)
+                xi = zx[i]; yi = zy[i]
+                rpx = rpy = edx = edy = np.float32(0.0)
                 for j in range(N):
-                    dx = xi - zx[j]
-                    dy = yi - zy[j]
+                    dx = xi - zx[j]; dy = yi - zy[j]
                     r = dx * dx + dy * dy
-                    q = np.float32(1.0) / (np.float32(1.0) + r * r)
-                    w = r * q * q + np.float32(0.25) / (np.float32(1.0) + r)
-                    sbx = xi - z0x[j]
-                    sby = yi - z0y[j]
-                    s = sbx * sbx + sby * sby
-                    u = np.float32(0.25) / (np.float32(1.0) + s)
-                    fx += w * dx - u * sbx
-                    fy += w * dy - u * sby
-                gx = ax_b[i] - fx * inv_cnt + tether[i] * (xi - z0x[i])
-                gy = ay_b[i] - fy * inv_cnt + tether[i] * (yi - z0y[i])
+                    if j != i:
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        qtot += q
+                        wr = rp * q * q
+                        rpx += wr * dx; rpy += wr * dy
+                    we = np.float32(0.25) / (one + r)
+                    sbx = xi - z0x[j]; sby = yi - z0y[j]
+                    ue = np.float32(0.25) / (one + sbx * sbx + sby * sby)
+                    edx += we * dx - ue * sbx
+                    edy += we * dy - ue * sby
+                rpx_b[i] = rpx; rpy_b[i] = rpy
+                edx_b[i] = edx; edy_b[i] = edy
+            z_mean = max(qtot / np.float32(N), np.float32(1e-6))
+            rep_scale = np.float32(2.0 - w_iso) / (np.float32(1.0 - w_iso) * z_mean + np.float32(w_iso) * count)
+            u_s = np.float32(t) / np.float32(steps)
+            lr_s = lr_base * (one - u_s * u_s)
+            for i in range(N):
+                gx = ax_b[i] - rep_scale * rpx_b[i] - edx_b[i] * inv_cnt + tether[i] * (zx[i] - z0x[i])
+                gy = ay_b[i] - rep_scale * rpy_b[i] - edy_b[i] * inv_cnt + tether[i] * (zy[i] - z0y[i])
                 mx[i] = np.float32(0.8) * mx[i] + np.float32(0.2) * gx
                 my[i] = np.float32(0.8) * my[i] + np.float32(0.2) * gy
                 vv[i] = np.float32(0.95) * vv[i] + np.float32(0.05) * (gx * gx + gy * gy)
                 st = lr_s / (np.float32(np.sqrt(float(vv[i]))) + np.float32(1e-6))
-                nx[i] = xi - st * mx[i]
-                ny[i] = yi - st * my[i]
+                nx[i] = zx[i] - st * mx[i]
+                ny[i] = zy[i] - st * my[i]
             for i in range(N):
-                zx[i] = nx[i]
-                zy[i] = ny[i]
+                zx[i] = nx[i]; zy[i] = ny[i]
         for i in range(N):
             y[g, i, 0] = zx[i] * h + cx
             y[g, i, 1] = zy[i] * h + cy
 
 
 @njit(cache=True, parallel=True, fastmath=True)
-def _chart_cpu_3d(y, idx, wts, steps):
-    """Exact Jacobi 3D local chart optimizer (parallel over charts, L1-cache resident)."""
+def _chart_cpu_3d(y, idx, wts, steps, w_iso):
+    """Exact Jacobi 3D local chart optimizer with continuous nu = 1 + w_iso kernel."""
     G, N, k = idx.shape
     frac = np.float32(k) / np.float32(N)
     log_k = np.float32(np.log(float(k)))
+    nu = np.float32(1.0 + w_iso)
+    t_floor = np.float32(0.35 * (1.0 - w_iso))
+    lr_base = np.float32(0.15 + 0.35 * w_iso)
+    att_mult = np.float32(1.0 - 0.5 * w_iso)
+    one = np.float32(1.0)
     for g in prange(G):
         cx = cy = cz = np.float32(0.0)
         for i in range(N):
-            cx += y[g, i, 0]
-            cy += y[g, i, 1]
-            cz += y[g, i, 2]
-        cx /= np.float32(N)
-        cy /= np.float32(N)
-        cz /= np.float32(N)
-        z0x = np.empty(N, dtype=np.float32)
-        z0y = np.empty(N, dtype=np.float32)
-        z0z = np.empty(N, dtype=np.float32)
+            cx += y[g, i, 0]; cy += y[g, i, 1]; cz += y[g, i, 2]
+        cx /= np.float32(N); cy /= np.float32(N); cz /= np.float32(N)
+        z0x = np.empty(N, dtype=np.float32); z0y = np.empty(N, dtype=np.float32); z0z = np.empty(N, dtype=np.float32)
         r2m = np.float32(0.0)
         for i in range(N):
-            ax = y[g, i, 0] - cx
-            ay = y[g, i, 1] - cy
-            az = y[g, i, 2] - cz
-            z0x[i] = ax
-            z0y[i] = ay
-            z0z[i] = az
-            r2m += ax * ax + ay * ay + az * az
+            ax = y[g, i, 0] - cx; ay = y[g, i, 1] - cy; az = y[g, i, 2] - cz
+            z0x[i] = ax; z0y[i] = ay; z0z[i] = az; r2m += ax * ax + ay * ay + az * az
         log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * (float(frac) ** (2.0 / 3.0))), 1e-12)))
-        count = np.float32(1.0)
+        count = one
         for t in range(6):
             inv_h2 = np.float32(np.exp(-float(log_h2)))
             msum = dsum = np.float32(0.0)
@@ -1280,19 +1335,19 @@ def _chart_cpu_3d(y, idx, wts, steps):
                     if j != i:
                         dx = xi - z0x[j]; dy = yi - z0y[j]; dz = zi - z0z[j]
                         r = (dx * dx + dy * dy + dz * dz) * inv_h2
-                        q = np.float32(1.0) / (np.float32(1.0) + r * r)
-                        msum += q
-                        dsum += q * (np.float32(1.0) - q)
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        msum += q; dsum += q * (one - q)
             count = max(msum / np.float32(N), np.float32(1e-6))
             err = log_k - np.float32(np.log(float(count)))
             if abs(err) < np.float32(0.02):
                 break
             if t < 5:
-                deriv = max(np.float32(2.0) * (dsum / np.float32(N)) / count, np.float32(0.15))
+                deriv = max(nu * (dsum / np.float32(N)) / count, np.float32(0.15))
                 log_h2 += min(max(err / deriv, np.float32(-2.5)), np.float32(2.5))
         h2 = max(np.float32(np.exp(float(log_h2))), np.float32(1e-12))
         h = np.float32(np.sqrt(float(h2)))
-        inv_h = np.float32(1.0) / h
+        inv_h = one / h
         tether = np.empty(N, dtype=np.float32)
         for i in range(N):
             xi = z0x[i]; yi = z0y[i]; zi = z0z[i]
@@ -1301,19 +1356,20 @@ def _chart_cpu_3d(y, idx, wts, steps):
                 t_id = idx[g, i, j]
                 dx = xi - z0x[t_id]; dy = yi - z0y[t_id]; dz = zi - z0z[t_id]
                 r = (dx * dx + dy * dy + dz * dz) / h2
-                ms += np.float32(1.0) / (np.float32(1.0) + r * r)
-            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - np.float32(1.0), np.float32(0.0))
-            tether[i] = frac / (exc * exc + frac)
+                ms += one / (one + r * _r_pow_m1_cpu(r, nu))
+            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - one, np.float32(0.0))
+            tr = frac / (exc * exc + frac)
+            tether[i] = t_floor + (one - t_floor) * tr
         for i in range(N):
-            z0x[i] *= inv_h
-            z0y[i] *= inv_h
-            z0z[i] *= inv_h
+            z0x[i] *= inv_h; z0y[i] *= inv_h; z0z[i] *= inv_h
         zx = z0x.copy(); zy = z0y.copy(); zz = z0z.copy()
         nx = np.empty(N, dtype=np.float32); ny = np.empty(N, dtype=np.float32); nz = np.empty(N, dtype=np.float32)
         mx = np.zeros(N, dtype=np.float32); my = np.zeros(N, dtype=np.float32); mz = np.zeros(N, dtype=np.float32)
         vv = np.zeros(N, dtype=np.float32)
         ax_b = np.empty(N, dtype=np.float32); ay_b = np.empty(N, dtype=np.float32); az_b = np.empty(N, dtype=np.float32)
-        inv_cnt = np.float32(1.0) / count
+        rpx_b = np.empty(N, dtype=np.float32); rpy_b = np.empty(N, dtype=np.float32); rpz_b = np.empty(N, dtype=np.float32)
+        edx_b = np.empty(N, dtype=np.float32); edy_b = np.empty(N, dtype=np.float32); edz_b = np.empty(N, dtype=np.float32)
+        inv_cnt = one / count
         for t in range(steps):
             for i in range(N):
                 ax_b[i] = ay_b[i] = az_b[i] = np.float32(0.0)
@@ -1323,37 +1379,48 @@ def _chart_cpu_3d(y, idx, wts, steps):
                     tg = idx[g, i, j]
                     dx = xi - zx[tg]; dy = yi - zy[tg]; dz = zi - zz[tg]
                     r = dx * dx + dy * dy + dz * dz
-                    w = np.float32(0.5) * wts[g, i, j] * r / (np.float32(1.0) + r * r)
+                    rp = _r_pow_m1_cpu(r, nu)
+                    w = att_mult * wts[g, i, j] * rp / (one + r * rp)
                     gx = w * dx; gy = w * dy; gz = w * dz
                     ax_b[i] += gx; ay_b[i] += gy; az_b[i] += gz
                     ax_b[tg] -= gx; ay_b[tg] -= gy; az_b[tg] -= gz
-            u_s = np.float32(t) / np.float32(steps)
-            lr_s = np.float32(0.5) * (np.float32(1.0) - u_s * u_s)
+            qtot = np.float32(0.0)
             for i in range(N):
                 xi = zx[i]; yi = zy[i]; zi = zz[i]
-                fx = fy = fz = np.float32(0.0)
+                rpx = rpy = rpz = edx = edy = edz = np.float32(0.0)
                 for j in range(N):
                     dx = xi - zx[j]; dy = yi - zy[j]; dz = zi - zz[j]
                     r = dx * dx + dy * dy + dz * dz
-                    q = np.float32(1.0) / (np.float32(1.0) + r * r)
-                    w = r * q * q + np.float32(0.25) / (np.float32(1.0) + r)
+                    if j != i:
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        qtot += q
+                        wr = rp * q * q
+                        rpx += wr * dx; rpy += wr * dy; rpz += wr * dz
+                    we = np.float32(0.25) / (one + r)
                     sbx = xi - z0x[j]; sby = yi - z0y[j]; sbz = zi - z0z[j]
-                    s = sbx * sbx + sby * sby + sbz * sbz
-                    u = np.float32(0.25) / (np.float32(1.0) + s)
-                    fx += w * dx - u * sbx
-                    fy += w * dy - u * sby
-                    fz += w * dz - u * sbz
-                gx = ax_b[i] - fx * inv_cnt + tether[i] * (xi - z0x[i])
-                gy = ay_b[i] - fy * inv_cnt + tether[i] * (yi - z0y[i])
-                gz = az_b[i] - fz * inv_cnt + tether[i] * (zi - z0z[i])
+                    ue = np.float32(0.25) / (one + sbx * sbx + sby * sby + sbz * sbz)
+                    edx += we * dx - ue * sbx
+                    edy += we * dy - ue * sby
+                    edz += we * dz - ue * sbz
+                rpx_b[i] = rpx; rpy_b[i] = rpy; rpz_b[i] = rpz
+                edx_b[i] = edx; edy_b[i] = edy; edz_b[i] = edz
+            z_mean = max(qtot / np.float32(N), np.float32(1e-6))
+            rep_scale = np.float32(2.0 - w_iso) / (np.float32(1.0 - w_iso) * z_mean + np.float32(w_iso) * count)
+            u_s = np.float32(t) / np.float32(steps)
+            lr_s = lr_base * (one - u_s * u_s)
+            for i in range(N):
+                gx = ax_b[i] - rep_scale * rpx_b[i] - edx_b[i] * inv_cnt + tether[i] * (zx[i] - z0x[i])
+                gy = ay_b[i] - rep_scale * rpy_b[i] - edy_b[i] * inv_cnt + tether[i] * (zy[i] - z0y[i])
+                gz = az_b[i] - rep_scale * rpz_b[i] - edz_b[i] * inv_cnt + tether[i] * (zz[i] - z0z[i])
                 mx[i] = np.float32(0.8) * mx[i] + np.float32(0.2) * gx
                 my[i] = np.float32(0.8) * my[i] + np.float32(0.2) * gy
                 mz[i] = np.float32(0.8) * mz[i] + np.float32(0.2) * gz
                 vv[i] = np.float32(0.95) * vv[i] + np.float32(0.05) * (gx * gx + gy * gy + gz * gz)
                 st = lr_s / (np.float32(np.sqrt(float(vv[i]))) + np.float32(1e-6))
-                nx[i] = xi - st * mx[i]
-                ny[i] = yi - st * my[i]
-                nz[i] = zi - st * mz[i]
+                nx[i] = zx[i] - st * mx[i]
+                ny[i] = zy[i] - st * my[i]
+                nz[i] = zz[i] - st * mz[i]
             for i in range(N):
                 zx[i] = nx[i]; zy[i] = ny[i]; zz[i] = nz[i]
         for i in range(N):
@@ -1362,9 +1429,87 @@ def _chart_cpu_3d(y, idx, wts, steps):
             y[g, i, 2] = zz[i] * h + cz
 
 
-def optimize_cpu_charts(y, idx, weights, steps):
+def optimize_cpu_charts(y, idx, weights, steps, w_iso: float = 0.0):
     """Compiled Numba local chart refinement for 2D & 3D on CPU."""
     arr = y.contiguous().numpy()
+    w_c = np.float32(max(0.0, min(1.0, float(w_iso))))
     fn = _chart_cpu_2d if arr.shape[2] == 2 else _chart_cpu_3d
-    _compute(fn, arr, idx.numpy(), weights.numpy(), int(steps))
+    _compute(fn, arr, idx.numpy(), weights.numpy(), int(steps), w_c)
     return torch.from_numpy(arr)
+
+
+@njit(cache=True, parallel=True)
+def _jacobs_step_cpu(y, vel, gains, grad, lr, mom):
+    n = y.size
+    yf = y.reshape(n)
+    vf = vel.reshape(n)
+    gf = gains.reshape(n)
+    gr = grad.reshape(n)
+    z0 = np.float32(0.0)
+    add_g = np.float32(0.2)
+    mul_g = np.float32(0.8)
+    min_g = np.float32(0.01)
+    lr32 = np.float32(lr)
+    m32 = np.float32(mom)
+    for i in prange(n):
+        g = gr[i]
+        v = vf[i]
+        gn = gf[i]
+        gn = (gn + add_g) if (g * v < z0) else max(gn * mul_g, min_g)
+        vn = m32 * v - lr32 * gn * g
+        gf[i] = gn
+        vf[i] = vn
+        yf[i] += vn
+
+
+def jacobs_step_cpu(y, vel, gains, grad, lr: float, mom: float):
+    _compute(_jacobs_step_cpu, y.numpy(), vel.numpy(), gains.numpy(), grad.numpy(), float(lr), float(mom))
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _lmc_grad_bal_cpu(y, y_lm, b_tgt):
+    n, d = y.shape
+    L = y_lm.shape[0]
+    inv_nl = 1.0 / float(n * L)
+    sa = np.zeros(n, dtype=np.float64)
+    sa2 = np.zeros(n, dtype=np.float64)
+    sab = np.zeros(n, dtype=np.float64)
+    for i in prange(n):
+        a_s = 0.0; a2_s = 0.0; ab_s = 0.0
+        for m in range(L):
+            r2 = 1e-6
+            for c in range(d):
+                diff = float(y[i, c] - y_lm[m, c])
+                r2 += diff * diff
+            r = np.sqrt(r2)
+            a = np.sqrt(r + 1e-2)
+            a_s += a; a2_s += a * a; ab_s += a * float(b_tgt[i, m])
+        sa[i] = a_s; sa2[i] = a2_s; sab[i] = ab_s
+    mu_a = float(sa.sum()) * inv_nl
+    var_a = max(float(sa2.sum()) * inv_nl - mu_a * mu_a, 1e-12)
+    sig_a = np.sqrt(var_a)
+    inv_sig = 1.0 / sig_a
+    r_corr = (float(sab.sum()) * inv_nl) * inv_sig
+    r_inv_sig = np.float32(r_corr * inv_sig)
+    mu32 = np.float32(mu_a)
+    inv_nl32 = np.float32(inv_nl)
+    out = np.empty_like(y)
+    for i in prange(n):
+        for c in range(d):
+            out[i, c] = np.float32(0.0)
+        for m in range(L):
+            r2 = np.float32(1e-6)
+            for c in range(d):
+                diff = y[i, c] - y_lm[m, c]
+                r2 += diff * diff
+            r = np.float32(np.sqrt(float(r2)))
+            a = np.float32(np.sqrt(float(r) + 1e-2))
+            gA = -(b_tgt[i, m] - r_inv_sig * (a - mu32)) * inv_nl32
+            wp = gA / (np.float32(2.0) * a * (r + np.float32(1e-2)))
+            for c in range(d):
+                out[i, c] += wp * (y[i, c] - y_lm[m, c])
+    return out
+
+
+def lmc_grad_bal_cpu(y, y_lm, b_tgt):
+    return torch.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy()))

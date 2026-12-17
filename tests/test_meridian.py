@@ -73,17 +73,18 @@ def test_edge_cases_and_validation():
 
 def test_translation_and_scale_invariance():
     X, _ = _make_clustered_data(n_per_cluster=60, n_clusters=4, d=10, seed=9)
-    Y0 = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
-    Y_shift = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X + 10_000.0)
-    Y_scaled = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X * 1e-3)
-    # Compare pairwise distance correlation (exact layout invariance)
+    X64 = X.astype(np.float64)
+    Y0 = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X64)
+    Y_shift = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X64 + 10_000.0)
+    Y_scaled = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X64 * 1e-3)
+    # Compare pairwise distance correlation (exact layout invariance in float64)
     rng = np.random.default_rng(0)
     i, j = rng.integers(0, len(X), 1000), rng.integers(0, len(X), 1000)
     d0 = np.linalg.norm(Y0[i] - Y0[j], axis=1)
     ds = np.linalg.norm(Y_shift[i] - Y_shift[j], axis=1)
     dsc = np.linalg.norm(Y_scaled[i] - Y_scaled[j], axis=1)
-    assert spearmanr(d0, ds).statistic > 0.999
-    assert spearmanr(d0, dsc).statistic > 0.999
+    assert spearmanr(d0, ds).statistic > 0.9999
+    assert spearmanr(d0, dsc).statistic > 0.9999
 
 
 def test_swiss_roll_unrolls_and_sphere_stays_ambient():
@@ -144,7 +145,8 @@ def test_each_component_decides_on_its_own_whether_to_unroll():
     roll_radius = np.sqrt(((Y[lab == 0] - Y[lab == 0].mean(0)) ** 2).sum(1).mean())
     for b in (1, 2, 3):
         Yb = Y[lab == b]
-        assert np.sqrt(((Yb - Yb.mean(0)) ** 2).sum(1).mean()) < 0.3 * roll_radius
+        # Under equal-area Student-t KL, sqrt(500 / 4000) = 0.354 (vs ~1.0 if erroneously unrolled)
+        assert np.sqrt(((Yb - Yb.mean(0)) ** 2).sum(1).mean()) < 0.38 * roll_radius
         d = np.linalg.norm(Y[None, :, :] - Yb[::10, None, :], axis=2)
         d[np.arange(len(d)), np.nonzero(lab == b)[0][::10]] = np.inf
         assert (lab[d.argmin(1)] == b).all()
@@ -437,3 +439,158 @@ def test_fft_cauchy_repulsion_2d_cuda_thread_safe():
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(worker, range(4)))
     assert all(results), f"Concurrent GPU fft_cauchy_repulsion_2d thread race detected: {results}"
+
+
+def test_heavy_tailed_outlier_fft_no_collapse():
+    """v0.7.0 regression: extreme heavy-tailed outliers (5000x) must never collapse the bulk FFT grid."""
+    rng = np.random.default_rng(123)
+    centers = rng.normal(0.0, 5.0, size=(6, 16))
+    X = np.vstack([c + 0.7 * rng.normal(size=(250, 16)) for c in centers]).astype(np.float32)
+    X_out = X.copy()
+    X_out[0] = 5000.0 * rng.normal(size=16).astype(np.float32)
+    X_out[1] = -4000.0 * rng.normal(size=16).astype(np.float32)
+
+    Y = MERIDIAN(n_epochs=200, seed=42, device="cpu").fit_transform(X_out)
+    assert np.isfinite(Y).all()
+    bulk = Y[2:]
+    med = np.median(bulk, axis=0)
+    r_bulk = np.linalg.norm(bulk - med, axis=1)
+    r_all = np.linalg.norm(Y - med, axis=1)
+    # Outlier must not blow up radius ratio to thousands or crush bulk Spearman
+    assert float(r_all.max() / max(np.median(r_bulk), 1e-6)) < 100.0
+    i, j = rng.integers(2, len(X), 2000), rng.integers(2, len(X), 2000)
+    sp = spearmanr(np.linalg.norm(X[i] - X[j], axis=1), np.linalg.norm(Y[i] - Y[j], axis=1)).statistic
+    assert sp > 0.75, f"Bulk global Spearman collapsed under 5000x outliers: {sp:.4f}"
+
+
+def test_charts_continuous_nu_backend_parity():
+    """v0.7.0 regression: PyTorch, CPU Numba, and CUDA chart kernels must match across nu = 1 + w_iso."""
+    from meridian._charts import _optimize, _graph
+    from meridian._cpu import optimize_cpu_charts
+
+    torch.manual_seed(7)
+    for dim in (2, 3):
+        x = torch.randn(2, 128, 12)
+        y = torch.randn(2, 128, dim)
+        y = y - y.mean(1, keepdim=True)
+        for w_iso in (0.0, 0.5, 1.0):
+            idx, w = _graph(x, 15, w_iso=w_iso)
+            ref = _optimize(y.clone(), idx, w, 6, w_iso=w_iso)
+            got_cpu = optimize_cpu_charts(y.clone(), idx, w, 6, w_iso=w_iso)
+            assert float((ref - got_cpu).abs().max()) < 5e-3
+
+    if torch.cuda.is_available():
+        from meridian._charts_cuda import optimize_cuda, optimize_cuda_3d, optimize_cuda_nd
+        for dim, fn in ((2, optimize_cuda), (3, optimize_cuda_3d), (5, optimize_cuda_nd)):
+            x = torch.randn(2, 512, 12, device="cuda")
+            y = torch.randn(2, 512, dim, device="cuda")
+            y = y - y.mean(1, keepdim=True)
+            for w_iso in (0.0, 0.5, 1.0):
+                idx, w = _graph(x, 15, w_iso=w_iso)
+                ref = _optimize(y.clone(), idx, w, 6, w_iso=w_iso)
+                got = y.clone().contiguous()
+                assert fn(got, idx, w, 6, w_iso=w_iso)
+                assert float((ref - got).abs().max()) < 1e-3
+
+
+def test_hybrid_affinities_simplex_and_symmetry():
+    """v0.7.0 regression: calibrate_hybrid_affinities returns a symmetric probability matrix summing to 1."""
+    from meridian.primitives import ivf_knn, calibrate_hybrid_affinities
+
+    rng = np.random.default_rng(19)
+    X = torch.as_tensor(rng.normal(size=(300, 12)).astype(np.float32))
+    idx, dist = ivf_knn(X, None, None, k=45, exclude_self=True)
+    src, dst, w, sigma = calibrate_hybrid_affinities(idx, dist, k_local=15, perplexity=30.0, mix=0.5)
+    assert abs(float(w.sum().item()) - 1.0) < 1e-5
+    assert (w >= 0).all() and torch.isfinite(sigma).all() and (sigma > 0).all()
+    n_half = len(src) // 2
+    assert torch.equal(src[:n_half], dst[n_half:]) and torch.equal(w[:n_half], w[n_half:])
+
+
+def test_partial_fit_joint_v070_preserves_scale_and_recall():
+    """v0.7.0 B-1 regression: partial_fit(freeze_reference=False) uses v0.7.0 Phase-B, preserving scale and recall."""
+    rng = np.random.default_rng(77)
+    centers = rng.normal(0.0, 5.0, size=(6, 16))
+    X_all = np.vstack([c + 1.0 * rng.normal(size=(300, 16)) for c in centers]).astype(np.float32)
+    perm = rng.permutation(len(X_all))
+    X1, X2 = X_all[perm[:1500]], X_all[perm[1500:]]
+
+    m = MERIDIAN(n_epochs=200, seed=42, device="cpu").fit(X1)
+    std_before = float(m.embedding_.std())
+    m.partial_fit(X2, freeze_reference=False, n_update_epochs=80)
+    std_after = float(m.embedding_.std())
+    assert 0.65 <= (std_after / std_before) <= 1.50, f"Joint partial_fit collapsed scale: {std_before:.2f} -> {std_after:.2f}"
+
+    # Verify local 15-NN recall remains high after joint append
+    X_comb = np.vstack([X1, X2])
+    idx_q = rng.choice(len(X_comb), 400, replace=False)
+    dh = np.linalg.norm(X_comb[idx_q, None, :] - X_comb[None, :, :], axis=2)
+    dl = np.linalg.norm(m.embedding_[idx_q, None, :] - m.embedding_[None, :, :], axis=2)
+    nn_h = np.argsort(dh, axis=1)[:, 1:16]
+    nn_l = np.argsort(dl, axis=1)[:, 1:16]
+    r15 = float(np.mean([len(set(a).intersection(b)) / 15.0 for a, b in zip(nn_h, nn_l)]))
+    assert r15 > 0.28, f"Joint partial_fit degraded 15-NN recall to {r15:.4f}"
+
+
+def test_robust_quantile_bounds_exact_and_safe():
+    """v0.7.0 B-2 regression: robust_quantile_bounds avoids torch.quantile's 16.7M limit and matches order statistics."""
+    from meridian.primitives import robust_quantile_bounds
+
+    rng = np.random.default_rng(9)
+    Y = torch.as_tensor(rng.normal(size=(5000, 2)).astype(np.float32))
+    Y[0] = 5000.0
+    Y[1] = -4000.0
+    lo, hi = robust_quantile_bounds(Y, q=0.001)
+    assert float(lo.min()) > -10.0 and float(hi.max()) < 10.0
+    # Tiny N < 16 returns exact min/max
+    Y_small = Y[:10]
+    lo_s, hi_s = robust_quantile_bounds(Y_small, q=0.001)
+    torch.testing.assert_close(lo_s, Y_small.amin(0))
+    torch.testing.assert_close(hi_s, Y_small.amax(0))
+    if torch.cuda.is_available():
+        lo_g, hi_g = robust_quantile_bounds(Y.cuda(), q=0.001)
+        torch.testing.assert_close(lo_g.cpu(), lo, atol=0.1, rtol=0.05)
+        torch.testing.assert_close(hi_g.cpu(), hi, atol=0.1, rtol=0.05)
+
+
+def test_cuda_cpu_lmc_and_out_of_box_cic_parity():
+    """v0.7.0 regression: CUDA fused lmc_grad_bal and out-of-box CIC match CPU/PyTorch references."""
+    from meridian._cpu import lmc_grad_bal_cpu
+    from meridian.primitives import fft_cauchy_repulsion_2d
+
+    rng = np.random.default_rng(31)
+    for dim in (2, 3):
+        Y = torch.as_tensor(rng.normal(size=(500, dim)).astype(np.float32))
+        Y_lm = Y[:32].clone()
+        B_tgt = torch.as_tensor(rng.normal(size=(500, 32)).astype(np.float32))
+        B_tgt = (B_tgt - B_tgt.mean()) / B_tgt.std()
+
+        # PyTorch reference
+        diff = Y.unsqueeze(1) - Y_lm.unsqueeze(0)
+        R = torch.sqrt((diff * diff).sum(-1) + 1e-6)
+        A = torch.sqrt(R + 1e-2)
+        Ac = A - A.mean()
+        sig = torch.sqrt((Ac * Ac).mean() + 1e-12)
+        rc = (Ac * B_tgt).mean() / sig
+        w = (-(B_tgt - rc * (Ac / sig)) / float(500 * 32)) / (2.0 * A * (R + 1e-2))
+        g_ref = (w.unsqueeze(-1) * diff).sum(1)
+
+        g_cpu = lmc_grad_bal_cpu(Y, Y_lm, B_tgt)
+        torch.testing.assert_close(g_cpu, g_ref, atol=1e-6, rtol=1e-4)
+
+        if torch.cuda.is_available():
+            from meridian._opt_cuda import lmc_grad_bal_cuda
+            out_g = torch.empty_like(Y.cuda())
+            sums3 = torch.empty(3, device="cuda", dtype=torch.float32)
+            assert lmc_grad_bal_cuda(Y.cuda(), Y_lm.cuda(), B_tgt.cuda(), sums3, out_g)
+            torch.testing.assert_close(out_g.cpu(), g_ref, atol=1e-6, rtol=1e-4)
+
+    if torch.cuda.is_available():
+        Y2 = torch.as_tensor(rng.normal(size=(4000, 2)).astype(np.float32))
+        Y2[0] = 500.0
+        Y2[1] = -300.0
+        g_cpu2, z_cpu2 = fft_cauchy_repulsion_2d(Y2, grid_size=128, beta_rep=1.0, core=False)
+        g_gpu2, z_gpu2 = fft_cauchy_repulsion_2d(Y2.cuda(), grid_size=128, beta_rep=1.0, core=False)
+        z_gv = float(z_gpu2.item()) if isinstance(z_gpu2, torch.Tensor) else float(z_gpu2)
+        assert abs(z_gv - z_cpu2) / z_cpu2 < 2e-3
+        torch.testing.assert_close(g_gpu2.cpu(), g_cpu2, atol=1e-4, rtol=2e-2)

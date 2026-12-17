@@ -160,28 +160,36 @@ def compute_developable_macro_metric(
                 thick.append(math.sqrt(rest / max(tot, 1e-12)))
         e_thick = float(np.median(thick)) if thick else 1.0
 
-        Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub))
-        Dz = _pairdist(Z)
         iu = np.triu_indices(len(ii), 1)
         g_u = G_geo[iu]
-        dz_u = Dz[iu]
         da_u = D_sub[iu]
         g_norm2 = max(float(np.sum(g_u * g_u)), 1e-12)
-        e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)
         e_bend = math.sqrt(float(np.sum((g_u - da_u) ** 2)) / g_norm2)
 
-        eu, ev = sub.nonzero()
-        keep = eu < ev
-        eu, ev = eu[keep], ev[keep]
-        if len(eu) > 0:
-            de_x = D_sub[eu, ev]
-            de_z = Dz[eu, ev]
-            e_edge = math.sqrt(float(np.sum((de_z - de_x) ** 2)) / max(float(np.sum(de_x * de_x)), 1e-12))
+        # Exact algebraic short-circuit: since e_chart >= 0 and e_edge >= 0 identically,
+        # e_thick >= e_bend guarantees 1 - (e_chart + e_edge + e_thick) / e_bend <= 0 -> a == 0.
+        if e_thick >= e_bend or e_bend <= 1e-12:
+            e_chart = 0.0
+            e_edge = 0.0
+            a = 0.0
         else:
-            e_edge = 1.0
+            Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub))
+            Dz = _pairdist(Z)
+            dz_u = Dz[iu]
+            e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)
 
-        # Single zero-constant Gauss developability weight in [0, 1]
-        a = math.sqrt(max(0.0, 1.0 - (e_chart + e_edge + e_thick) / max(e_bend, 1e-12)))
+            eu, ev = sub.nonzero()
+            keep = eu < ev
+            eu, ev = eu[keep], ev[keep]
+            if len(eu) > 0:
+                de_x = D_sub[eu, ev]
+                de_z = Dz[eu, ev]
+                e_edge = math.sqrt(float(np.sum((de_z - de_x) ** 2)) / max(float(np.sum(de_x * de_x)), 1e-12))
+            else:
+                e_edge = 1.0
+
+            # Single zero-constant Gauss developability weight in [0, 1]
+            a = math.sqrt(max(0.0, 1.0 - (e_chart + e_edge + e_thick) / max(e_bend, 1e-12)))
         alpha_patch[ii] = a
         if a > 0.0:
             D_out[np.ix_(ii, ii)] = (1.0 - a) * D_sub + a * Dz

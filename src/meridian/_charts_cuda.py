@@ -1,13 +1,10 @@
-"""Fused chart steps for CUDA (2D, 3D, and general d <= 32). Optional: torch-only builds use the tensor path."""
+"""Fused chart steps for CUDA (2D, 3D, and general d <= 32) with continuous nu = 1 + w_iso kernel."""
 from __future__ import annotations
 
 import torch
 
-from ._cuda import launch
+from ._opt_cuda import _launch_ex
 
-# One thread per point, one block per 512-point chart. Positions, gradients
-# and the reduction scratch stay in shared memory across solver iterations.
-# Only the sparse graph and the map are read from global memory.
 _SOURCE = r"""
 constexpr int N = 512;
 
@@ -29,15 +26,25 @@ __device__ float distance2(float2 a, float2 b) {
     return dx * dx + dy * dy;
 }
 
-extern "C" __global__ __launch_bounds__(N) void chart(
+__device__ __forceinline__ float r_pow_m1(float r, float nu) {
+    if (nu <= 1.0001f) return 1.f;
+    if (nu >= 1.9999f) return r;
+    return powf(fmaxf(r, 1e-12f), nu - 1.f);
+}
+
+extern "C" __global__ __launch_bounds__(N) void chart_nu(
     float2* positions, const long long* indices, const float* weights,
-    const int k, const int steps
+    const int k, const int steps, const float w_iso
 ) {
     __shared__ float2 initial[N], current[N], reverse[N];
     __shared__ float scratch[N];
     const int i = threadIdx.x;
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
+    const float nu = 1.f + w_iso;
+    const float t_floor = 0.35f * (1.f - w_iso);
+    const float lr_base = 0.15f + 0.35f * w_iso;
+    const float att_mult = 1.f - 0.5f * w_iso;
     float2 z = positions[row];
     initial[i] = z;
     float log_h2 = logf(fmaxf(average(z.x*z.x + z.y*z.y, scratch) * frac, 1e-12f));
@@ -48,9 +55,10 @@ extern "C" __global__ __launch_bounds__(N) void chart(
         float mass = 0.f, dq = 0.f;
         #pragma unroll 8
         for (int j = 0; j < N; ++j) {
-            const float r = distance2(z, initial[j]) * inverse;
             if (j != i) {
-                const float q = 1.f / (1.f + r*r);
+                const float r = distance2(z, initial[j]) * inverse;
+                const float rp = r_pow_m1(r, nu);
+                const float q = 1.f / (1.f + r * rp);
                 mass += q;
                 dq += q * (1.f - q);
             }
@@ -58,7 +66,7 @@ extern "C" __global__ __launch_bounds__(N) void chart(
         count = fmaxf(average(mass, scratch), 1e-6f);
         if (fabsf(log_k - logf(count)) < 0.02f) break;
         if (t < 5) {
-            const float deriv = fmaxf(2.f * average(dq, scratch) / count, 0.15f);
+            const float deriv = fmaxf(nu * average(dq, scratch) / count, 0.15f);
             const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
             log_h2 += step_h;
         }
@@ -68,52 +76,62 @@ extern "C" __global__ __launch_bounds__(N) void chart(
     float mass = 0.f;
     for (int j = 0; j < k; ++j) {
         const float r = distance2(z, initial[indices[first + j]]) / h2;
-        mass += 1.f / (1.f + r*r);
+        mass += 1.f / (1.f + r * r_pow_m1(r, nu));
     }
     const float excess = fmaxf((mass / k) * (N - 1) / count - 1.f, 0.f);
-    const float tether = frac / (excess * excess + frac);
+    const float tether_raw = frac / (excess * excess + frac);
+    const float tether = t_floor + (1.f - t_floor) * tether_raw;
     __syncthreads();
     z.x /= h; z.y /= h;
     initial[i] = z;
-    float mx = 0, my = 0, v = 0;
+    float mx = 0.f, my = 0.f, v = 0.f;
     for (int t = 0; t < steps; ++t) {
         current[i] = z;
         reverse[i] = make_float2(0.f, 0.f);
         __syncthreads();
-        float ax = 0, ay = 0;
+        float ax = 0.f, ay = 0.f;
         for (int j = first; j < first + k; ++j) {
             const int target = indices[j];
             const float2 a = current[target];
             const float r = distance2(z, a);
-            const float w = .5f * weights[j] * r / (1.f + r*r);
+            const float rp = r_pow_m1(r, nu);
+            const float w = att_mult * weights[j] * rp / (1.f + r * rp);
             const float dx = w * (z.x - a.x), dy = w * (z.y - a.y);
             ax += dx; ay += dy;
             atomicAdd(&reverse[target].x, -dx);
             atomicAdd(&reverse[target].y, -dy);
         }
-        float fx = 0, fy = 0;
+        float rpx = 0.f, rpy = 0.f, edx = 0.f, edy = 0.f, qsum = 0.f;
         #pragma unroll 8
         for (int j = 0; j < N; ++j) {
             const float2 a = current[j], b = initial[j];
             const float r = distance2(z, a), s = distance2(z, b);
-            const float q = 1.f / (1.f + r*r);
-            const float w = r*q*q + .25f / (1.f + r), u = .25f / (1.f + s);
-            fx += w * (z.x - a.x) - u * (z.x - b.x);
-            fy += w * (z.y - a.y) - u * (z.y - b.y);
+            if (j != i) {
+                const float rp = r_pow_m1(r, nu);
+                const float q = 1.f / (1.f + r * rp);
+                qsum += q;
+                const float wr = rp * q * q;
+                rpx += wr * (z.x - a.x);
+                rpy += wr * (z.y - a.y);
+            }
+            const float we = 0.25f / (1.f + r);
+            const float ue = 0.25f / (1.f + s);
+            edx += we * (z.x - a.x) - ue * (z.x - b.x);
+            edy += we * (z.y - a.y) - ue * (z.y - b.y);
         }
-        __syncthreads();
-        const float dx = ax + reverse[i].x - fx/count + tether * (z.x - initial[i].x);
-        const float dy = ay + reverse[i].y - fy/count + tether * (z.y - initial[i].y);
+        const float z_mean = fmaxf(average(qsum, scratch), 1e-6f);
+        const float rep_scale = (2.f - w_iso) / ((1.f - w_iso) * z_mean + w_iso * count);
+        const float dx = ax + reverse[i].x - rep_scale * rpx - edx / count + tether * (z.x - initial[i].x);
+        const float dy = ay + reverse[i].y - rep_scale * rpy - edy / count + tether * (z.y - initial[i].y);
         mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy;
         v = .95f*v + .05f*(dx*dx + dy*dy);
         const float u = float(t) / steps;
-        const float step = .5f * (1.f - u*u) / (sqrtf(v) + 1e-6f);
+        const float step = lr_base * (1.f - u*u) / (sqrtf(v) + 1e-6f);
         z.x -= step*mx; z.y -= step*my;
     }
     positions[row] = make_float2(z.x*h, z.y*h);
 }
 """
-
 
 _SOURCE_3D = r"""
 constexpr int N = 512;
@@ -136,15 +154,25 @@ __device__ float distance2_3(float3 a, float3 b) {
     return dx * dx + dy * dy + dz * dz;
 }
 
-extern "C" __global__ __launch_bounds__(N) void chart3d(
+__device__ __forceinline__ float r_pow_m1_3(float r, float nu) {
+    if (nu <= 1.0001f) return 1.f;
+    if (nu >= 1.9999f) return r;
+    return powf(fmaxf(r, 1e-12f), nu - 1.f);
+}
+
+extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
     float3* positions, const long long* indices, const float* weights,
-    const int k, const int steps
+    const int k, const int steps, const float w_iso
 ) {
     __shared__ float3 initial[N], current[N], reverse[N];
     __shared__ float scratch[N];
     const int i = threadIdx.x;
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
+    const float nu = 1.f + w_iso;
+    const float t_floor = 0.35f * (1.f - w_iso);
+    const float lr_base = 0.15f + 0.35f * w_iso;
+    const float att_mult = 1.f - 0.5f * w_iso;
     float3 z = positions[row];
     initial[i] = z;
     float log_h2 = logf(fmaxf(average3(z.x*z.x + z.y*z.y + z.z*z.z, scratch) * powf(frac, 2.f / 3.f), 1e-12f));
@@ -155,9 +183,10 @@ extern "C" __global__ __launch_bounds__(N) void chart3d(
         float mass = 0.f, dq = 0.f;
         #pragma unroll 8
         for (int j = 0; j < N; ++j) {
-            const float r = distance2_3(z, initial[j]) * inverse;
             if (j != i) {
-                const float q = 1.f / (1.f + r*r);
+                const float r = distance2_3(z, initial[j]) * inverse;
+                const float rp = r_pow_m1_3(r, nu);
+                const float q = 1.f / (1.f + r * rp);
                 mass += q;
                 dq += q * (1.f - q);
             }
@@ -165,7 +194,7 @@ extern "C" __global__ __launch_bounds__(N) void chart3d(
         count = fmaxf(average3(mass, scratch), 1e-6f);
         if (fabsf(log_k - logf(count)) < 0.02f) break;
         if (t < 5) {
-            const float deriv = fmaxf(2.f * average3(dq, scratch) / count, 0.15f);
+            const float deriv = fmaxf(nu * average3(dq, scratch) / count, 0.15f);
             const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
             log_h2 += step_h;
         }
@@ -175,55 +204,66 @@ extern "C" __global__ __launch_bounds__(N) void chart3d(
     float mass = 0.f;
     for (int j = 0; j < k; ++j) {
         const float r = distance2_3(z, initial[indices[first + j]]) / h2;
-        mass += 1.f / (1.f + r*r);
+        mass += 1.f / (1.f + r * r_pow_m1_3(r, nu));
     }
     const float excess = fmaxf((mass / k) * (N - 1) / count - 1.f, 0.f);
-    const float tether = frac / (excess * excess + frac);
+    const float tether_raw = frac / (excess * excess + frac);
+    const float tether = t_floor + (1.f - t_floor) * tether_raw;
     __syncthreads();
     z.x /= h; z.y /= h; z.z /= h;
     initial[i] = z;
-    float mx = 0, my = 0, mz = 0, v = 0;
+    float mx = 0.f, my = 0.f, mz = 0.f, v = 0.f;
     for (int t = 0; t < steps; ++t) {
         current[i] = z;
         reverse[i] = make_float3(0.f, 0.f, 0.f);
         __syncthreads();
-        float ax = 0, ay = 0, az = 0;
+        float ax = 0.f, ay = 0.f, az = 0.f;
         for (int j = first; j < first + k; ++j) {
             const int target = indices[j];
             const float3 a = current[target];
             const float r = distance2_3(z, a);
-            const float w = .5f * weights[j] * r / (1.f + r*r);
+            const float rp = r_pow_m1_3(r, nu);
+            const float w = att_mult * weights[j] * rp / (1.f + r * rp);
             const float dx = w * (z.x - a.x), dy = w * (z.y - a.y), dz = w * (z.z - a.z);
             ax += dx; ay += dy; az += dz;
             atomicAdd(&reverse[target].x, -dx);
             atomicAdd(&reverse[target].y, -dy);
             atomicAdd(&reverse[target].z, -dz);
         }
-        float fx = 0, fy = 0, fz = 0;
+        float rpx = 0.f, rpy = 0.f, rpz = 0.f, edx = 0.f, edy = 0.f, edz = 0.f, qsum = 0.f;
         #pragma unroll 8
         for (int j = 0; j < N; ++j) {
             const float3 a = current[j], b = initial[j];
             const float r = distance2_3(z, a), s = distance2_3(z, b);
-            const float q = 1.f / (1.f + r*r);
-            const float w = r*q*q + .25f / (1.f + r), u = .25f / (1.f + s);
-            fx += w * (z.x - a.x) - u * (z.x - b.x);
-            fy += w * (z.y - a.y) - u * (z.y - b.y);
-            fz += w * (z.z - a.z) - u * (z.z - b.z);
+            if (j != i) {
+                const float rp = r_pow_m1_3(r, nu);
+                const float q = 1.f / (1.f + r * rp);
+                qsum += q;
+                const float wr = rp * q * q;
+                rpx += wr * (z.x - a.x);
+                rpy += wr * (z.y - a.y);
+                rpz += wr * (z.z - a.z);
+            }
+            const float we = 0.25f / (1.f + r);
+            const float ue = 0.25f / (1.f + s);
+            edx += we * (z.x - a.x) - ue * (z.x - b.x);
+            edy += we * (z.y - a.y) - ue * (z.y - b.y);
+            edz += we * (z.z - a.z) - ue * (z.z - b.z);
         }
-        __syncthreads();
-        const float dx = ax + reverse[i].x - fx/count + tether * (z.x - initial[i].x);
-        const float dy = ay + reverse[i].y - fy/count + tether * (z.y - initial[i].y);
-        const float dz = az + reverse[i].z - fz/count + tether * (z.z - initial[i].z);
+        const float z_mean = fmaxf(average3(qsum, scratch), 1e-6f);
+        const float rep_scale = (2.f - w_iso) / ((1.f - w_iso) * z_mean + w_iso * count);
+        const float dx = ax + reverse[i].x - rep_scale * rpx - edx / count + tether * (z.x - initial[i].x);
+        const float dy = ay + reverse[i].y - rep_scale * rpy - edy / count + tether * (z.y - initial[i].y);
+        const float dz = az + reverse[i].z - rep_scale * rpz - edz / count + tether * (z.z - initial[i].z);
         mx = .8f*mx + .2f*dx; my = .8f*my + .2f*dy; mz = .8f*mz + .2f*dz;
         v = .95f*v + .05f*(dx*dx + dy*dy + dz*dz);
         const float u = float(t) / steps;
-        const float step = .5f * (1.f - u*u) / (sqrtf(v) + 1e-6f);
+        const float step = lr_base * (1.f - u*u) / (sqrtf(v) + 1e-6f);
         z.x -= step*mx; z.y -= step*my; z.z -= step*mz;
     }
     positions[row] = make_float3(z.x*h, z.y*h, z.z*h);
 }
 """
-
 
 _SOURCE_ND_TEMPLATE = r"""
 constexpr int N = 512;
@@ -243,10 +283,16 @@ __device__ float average_nd(float value, float* scratch) {
     return mean;
 }
 
-extern "C" __global__ __launch_bounds__(N) void chart_nd(
+__device__ __forceinline__ float r_pow_m1_nd(float r, float nu) {
+    if (nu <= 1.0001f) return 1.f;
+    if (nu >= 1.9999f) return r;
+    return powf(fmaxf(r, 1e-12f), nu - 1.f);
+}
+
+extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
     float* positions, float* work_cur, float* work_rev,
     const long long* indices, const float* weights,
-    const int k, const int steps
+    const int k, const int steps, const float w_iso
 ) {
     __shared__ float scratch[N];
     __shared__ float tile_a[TILE * D];
@@ -256,16 +302,17 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
     const int row = base_blk + i;
     const int first = row * k;
     const float frac = float(k) / N;
+    const float nu = 1.f + w_iso;
+    const float t_floor = 0.35f * (1.f - w_iso);
+    const float lr_base = 0.15f + 0.35f * w_iso;
+    const float att_mult = 1.f - 0.5f * w_iso;
 
     float z0[D], z[D], m[D];
     float z2 = 0.f;
     #pragma unroll
     for (int c = 0; c < D; ++c) {
         float val = positions[row * D + c];
-        z0[c] = val;
-        z[c] = val;
-        m[c] = 0.f;
-        z2 += val * val;
+        z0[c] = val; z[c] = val; m[c] = 0.f; z2 += val * val;
     }
     float log_h2 = logf(fmaxf(average_nd(z2, scratch) * powf(frac, 2.f / float(D)), 1e-12f));
     const float log_k = logf(float(k));
@@ -290,7 +337,8 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
                         d2 += diff * diff;
                     }
                     const float r = d2 * inverse;
-                    const float q = 1.f / (1.f + r * r);
+                    const float rp = r_pow_m1_nd(r, nu);
+                    const float q = 1.f / (1.f + r * rp);
                     mass += q;
                     dq += q * (1.f - q);
                 }
@@ -300,7 +348,7 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
         count = fmaxf(average_nd(mass, scratch), 1e-6f);
         if (fabsf(log_k - logf(count)) < 0.02f) break;
         if (t < 5) {
-            const float deriv = fmaxf(2.f * average_nd(dq, scratch) / count, 0.15f);
+            const float deriv = fmaxf(nu * average_nd(dq, scratch) / count, 0.15f);
             const float step_h = fminf(fmaxf((log_k - logf(count)) / deriv, -2.5f), 2.5f);
             log_h2 += step_h;
         }
@@ -317,17 +365,16 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
             d2 += diff * diff;
         }
         const float r = d2 / h2;
-        mass_nb += 1.f / (1.f + r * r);
+        mass_nb += 1.f / (1.f + r * r_pow_m1_nd(r, nu));
     }
     const float excess = fmaxf((mass_nb / k) * (N - 1) / count - 1.f, 0.f);
-    const float tether = frac / (excess * excess + frac);
+    const float tether_raw = frac / (excess * excess + frac);
+    const float tether = t_floor + (1.f - t_floor) * tether_raw;
     __syncthreads();
     const float inv_h = 1.f / h;
     #pragma unroll
     for (int c = 0; c < D; ++c) {
-        z0[c] *= inv_h;
-        z[c] = z0[c];
-        positions[row * D + c] = z0[c];
+        z0[c] *= inv_h; z[c] = z0[c]; positions[row * D + c] = z0[c];
     }
     __syncthreads();
 
@@ -335,8 +382,7 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
     for (int t = 0; t < steps; ++t) {
         #pragma unroll
         for (int c = 0; c < D; ++c) {
-            work_cur[row * D + c] = z[c];
-            work_rev[row * D + c] = 0.f;
+            work_cur[row * D + c] = z[c]; work_rev[row * D + c] = 0.f;
         }
         __syncthreads();
         float acc[D];
@@ -344,14 +390,14 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
         for (int c = 0; c < D; ++c) acc[c] = 0.f;
         for (int j = first; j < first + k; ++j) {
             const int tgt = base_blk + int(indices[j]);
-            float r = 0.f;
-            float diff[D];
+            float r = 0.f; float diff[D];
             #pragma unroll
             for (int c = 0; c < D; ++c) {
                 diff[c] = z[c] - work_cur[tgt * D + c];
                 r += diff[c] * diff[c];
             }
-            const float w = .5f * weights[j] * r / (1.f + r * r);
+            const float rp = r_pow_m1_nd(r, nu);
+            const float w = att_mult * weights[j] * rp / (1.f + r * rp);
             #pragma unroll
             for (int c = 0; c < D; ++c) {
                 const float g = w * diff[c];
@@ -359,9 +405,10 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
                 atomicAdd(&work_rev[tgt * D + c], -g);
             }
         }
-        float frc[D];
+        float rpf[D], edf[D];
         #pragma unroll
-        for (int c = 0; c < D; ++c) frc[c] = 0.f;
+        for (int c = 0; c < D; ++c) { rpf[c] = 0.f; edf[c] = 0.f; }
+        float qsum = 0.f;
         for (int b = 0; b < N; b += TILE) {
             if (i < TILE) {
                 const int src_row = (base_blk + b + i) * D;
@@ -373,35 +420,39 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
             }
             __syncthreads();
             for (int tj = 0; tj < TILE; ++tj) {
+                const int j = b + tj;
                 float r = 0.f, s = 0.f;
                 #pragma unroll
                 for (int c = 0; c < D; ++c) {
                     const float da = z[c] - tile_a[tj * D + c];
                     const float db = z[c] - tile_b[tj * D + c];
-                    r += da * da;
-                    s += db * db;
+                    r += da * da; s += db * db;
                 }
-                const float q = 1.f / (1.f + r * r);
-                const float w = r * q * q + .25f / (1.f + r);
-                const float u = .25f / (1.f + s);
+                if (j != i) {
+                    const float rp = r_pow_m1_nd(r, nu);
+                    const float q = 1.f / (1.f + r * rp);
+                    qsum += q;
+                    const float wr = rp * q * q;
+                    #pragma unroll
+                    for (int c = 0; c < D; ++c) rpf[c] += wr * (z[c] - tile_a[tj * D + c]);
+                }
+                const float we = 0.25f / (1.f + r), ue = 0.25f / (1.f + s);
                 #pragma unroll
-                for (int c = 0; c < D; ++c) {
-                    frc[c] += w * (z[c] - tile_a[tj * D + c]) - u * (z[c] - tile_b[tj * D + c]);
-                }
+                for (int c = 0; c < D; ++c) edf[c] += we * (z[c] - tile_a[tj * D + c]) - ue * (z[c] - tile_b[tj * D + c]);
             }
             __syncthreads();
         }
-        float f2 = 0.f;
-        float df[D];
+        const float z_mean = fmaxf(average_nd(qsum, scratch), 1e-6f);
+        const float rep_scale = (2.f - w_iso) / ((1.f - w_iso) * z_mean + w_iso * count);
+        float f2 = 0.f; float df[D];
         #pragma unroll
         for (int c = 0; c < D; ++c) {
-            const float g = acc[c] + work_rev[row * D + c] - frc[c] / count + tether * (z[c] - z0[c]);
-            df[c] = g;
-            f2 += g * g;
+            const float g = acc[c] + work_rev[row * D + c] - rep_scale * rpf[c] - edf[c] / count + tether * (z[c] - z0[c]);
+            df[c] = g; f2 += g * g;
         }
         v = .95f * v + .05f * f2;
         const float u = float(t) / steps;
-        const float step = .5f * (1.f - u * u) / (sqrtf(v) + 1e-6f);
+        const float step = lr_base * (1.f - u * u) / (sqrtf(v) + 1e-6f);
         #pragma unroll
         for (int c = 0; c < D; ++c) {
             m[c] = .8f * m[c] + .2f * df[c];
@@ -409,44 +460,40 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd(
         }
     }
     #pragma unroll
-    for (int c = 0; c < D; ++c) {
-        positions[row * D + c] = z[c] * h;
-    }
+    for (int c = 0; c < D; ++c) positions[row * D + c] = z[c] * h;
 }
 """
 
 
-def optimize_cuda(z, idx, weights, steps):
-    """Run in-place on the current PyTorch stream if CUDA bindings are present."""
+def optimize_cuda(z, idx, weights, steps, w_iso: float = 0.0):
     if z.shape[1:] != (512, 2):
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
-    return launch(_SOURCE, b"chart", (z, idx, weights), (idx.shape[-1], steps),
-                  len(z), 512, fast_math=True)
+    w_c = max(0.0, min(1.0, float(w_iso)))
+    return _launch_ex(_SOURCE, b"chart_nu", (z, idx, weights), (int(idx.shape[-1]), int(steps), w_c),
+                      len(z), 512, fast_math=True)
 
 
-def optimize_cuda_3d(z, idx, weights, steps):
-    """Run 3D fused chart optimization in-place on CUDA if bindings are present."""
+def optimize_cuda_3d(z, idx, weights, steps, w_iso: float = 0.0):
     if z.shape[1:] != (512, 3):
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
-    return launch(_SOURCE_3D, b"chart3d", (z, idx, weights), (idx.shape[-1], steps),
-                  len(z), 512, fast_math=True)
+    w_c = max(0.0, min(1.0, float(w_iso)))
+    return _launch_ex(_SOURCE_3D, b"chart3d_nu", (z, idx, weights), (int(idx.shape[-1]), int(steps), w_c),
+                      len(z), 512, fast_math=True)
 
 
-def optimize_cuda_nd(z, idx, weights, steps):
-    """Run general d-D (4 <= d <= 32) fused tiled chart optimization in-place on CUDA."""
+def optimize_cuda_nd(z, idx, weights, steps, w_iso: float = 0.0):
     d = int(z.shape[2])
-    if not (4 <= d <= 32):
-        return False
-    if z.shape[1] != 512:
+    if not (4 <= d <= 32) or z.shape[1] != 512:
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    w_c = max(0.0, min(1.0, float(w_iso)))
     work_cur = torch.empty_like(z)
     work_rev = torch.empty_like(z)
     src = _SOURCE_ND_TEMPLATE.replace("__DIM__", str(d))
-    return launch(src, b"chart_nd", (z, work_cur, work_rev, idx, weights), (idx.shape[-1], steps),
-                  len(z), 512, fast_math=True)
+    return _launch_ex(src, b"chart_nd_nu", (z, work_cur, work_rev, idx, weights),
+                      (int(idx.shape[-1]), int(steps), w_c), len(z), 512, fast_math=True)
