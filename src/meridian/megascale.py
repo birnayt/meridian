@@ -11,40 +11,102 @@ import math
 import time
 
 import numpy as np
+from scipy import sparse
 import torch
 
 from ._atlas import AtlasIndex
+from ._metrics import normalize_chunk_torch, normalize_rows_float32, preprocess_fit_stats
 from .primitives import density_tempered_seeding, get_device
 
 
 def _choose_atlas_with_indices(x, size, device, seed, metric="euclidean"):
-    """A density-tempered sample without replacement and its row indices in x."""
-    if len(x) <= size:
-        return x, np.arange(len(x), dtype=np.int64)
+    """Full-corpus streaming density-tempered sample without replacement (dense or sparse CSR).
+
+    Fits a sqrt-codebook on a bounded sample, then streams ALL N rows in memory-bounded
+    chunks to compute exact global cell populations and select the top `size` arrivals
+    under exponential clocks weighted by sqrt(n_cell) — supporting arbitrary `atlas_size <= N`
+    (no 1.5M ceiling) and native sparse CSR without ever densifying the full matrix.
+    """
+    n = int(x.shape[0])
+    d = int(x.shape[1])
+    is_sp = sparse.issparse(x)
+    x_src = (x.tocsr() if not sparse.isspmatrix_csr(x) else x) if is_sp else x
+
+    if n <= size:
+        return x_src, np.arange(n, dtype=np.int64)
+
     rng = np.random.default_rng(seed)
-    if len(x) > 1_500_000:
-        ids = np.sort(rng.choice(len(x), 1_500_000, replace=False))
-        x_sub = x[ids]
+    # 1. Fit codebook on a bounded sample (<= 200k rows, <= ~256 MB float32)
+    cb_cap = min(n, 200_000, max(4096, (1 << 26) // max(d, 1)))
+    if cb_cap < n:
+        cb_ids = np.sort(rng.choice(n, cb_cap, replace=False))
+        x_cb = x_src[cb_ids]
     else:
-        ids = None
-        x_sub = x
-    if not np.isfinite(x_sub).all():
-        raise ValueError("Input X contains NaN or Inf values.")
-    from ._metrics import preprocess_fit
-    u, _, _ = preprocess_fit(x_sub, metric)
-    points = torch.as_tensor(u, device=device, dtype=torch.float32)
-    # A square-root codebook balances centers and points per cell. Each
-    # point's exponential clock runs at the inverse square root of its cell's
-    # population. Selecting the first 'size' arrivals weights a cell as sqrt(n)
-    # before depletion; there are no minimum quotas or truncation/fill steps.
-    _, cells, _ = density_tempered_seeding(
-        points, math.isqrt(len(x_sub)), seed=seed, n_lloyd=2, subsample_cap=65536,
+        x_cb = x_src
+
+    x_mean, x_scale = preprocess_fit_stats(x_cb, metric)
+    u_cb = normalize_rows_float32(x_cb, metric, x_mean, x_scale)
+    pts_cb = torch.as_tensor(u_cb, device=device, dtype=torch.float32)
+    n_cb = max(8, min(2048, math.isqrt(min(n, 1_500_000))))
+    n_cb = min(n_cb, max(4, len(pts_cb) // 2))
+    cb_centroids, _, _ = density_tempered_seeding(
+        pts_cb, n_cb, seed=seed, n_lloyd=2, subsample_cap=min(65536, len(pts_cb)),
     )
-    cells = cells.cpu().numpy()
-    times = rng.standard_exponential(len(x_sub)) * np.sqrt(np.bincount(cells)[cells])
-    pick = np.argpartition(times, size - 1)[:size]
-    orig_idx = pick if ids is None else ids[pick]
-    return x_sub[pick], orig_idx.astype(np.int64, copy=False)
+    del pts_cb, u_cb
+
+    cb_norm = cb_centroids.square().sum(dim=1)
+    mean_t = torch.as_tensor(x_mean, device=device, dtype=torch.float64) if x_mean is not None else None
+    chunk = max(1024, min(262_144, (1 << 26) // max(d, n_cb, 1)))
+
+    # 2. Pass 1 over ALL N rows: exact global cell counts + exact NaN/Inf validation
+    counts = np.zeros(len(cb_centroids), dtype=np.int64)
+    cell_chunks: list[np.ndarray] | None = [] if n <= 20_000_000 else None
+    for a in range(0, n, chunk):
+        b = min(a + chunk, n)
+        part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
+        q = normalize_chunk_torch(torch.as_tensor(part, device=device), metric, mean_t, x_scale)
+        c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
+        counts += np.bincount(c_ids, minlength=len(cb_centroids))
+        if cell_chunks is not None:
+            cell_chunks.append(c_ids.astype(np.int16, copy=False))
+    sqrt_counts = np.sqrt(np.maximum(counts, 1).astype(np.float64))
+
+    # 3. Pass 2: select exact top-`size` arrivals across ALL N rows in O(size) RAM
+    if cell_chunks is not None:
+        all_cells = np.concatenate(cell_chunks)
+        del cell_chunks
+        times = rng.standard_exponential(n) * sqrt_counts[all_cells]
+        del all_cells
+        pick = np.argpartition(times, size - 1)[:size]
+        pick.sort()
+    else:
+        best_times = np.empty(0, dtype=np.float64)
+        best_ids = np.empty(0, dtype=np.int64)
+        for a in range(0, n, chunk):
+            b = min(a + chunk, n)
+            part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
+            q = normalize_chunk_torch(torch.as_tensor(part, device=device), metric, mean_t, x_scale)
+            c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
+            t_blk = rng.standard_exponential(b - a) * sqrt_counts[c_ids]
+            id_blk = np.arange(a, b, dtype=np.int64)
+            if len(best_times) == 0:
+                if len(t_blk) <= size:
+                    best_times, best_ids = t_blk, id_blk
+                else:
+                    sel = np.argpartition(t_blk, size - 1)[:size]
+                    best_times, best_ids = t_blk[sel], id_blk[sel]
+            else:
+                comb_t = np.concatenate([best_times, t_blk])
+                comb_i = np.concatenate([best_ids, id_blk])
+                if len(comb_t) <= size:
+                    best_times, best_ids = comb_t, comb_i
+                else:
+                    sel = np.argpartition(comb_t, size - 1)[:size]
+                    best_times, best_ids = comb_t[sel], comb_i[sel]
+        pick = np.sort(best_ids)
+
+    sample = x_src[pick]
+    return sample, pick.astype(np.int64, copy=False)
 
 
 def _choose_atlas(x, size, device, seed, metric="euclidean"):
@@ -68,27 +130,21 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
     if index is None:
         index = AtlasIndex(state, k, model._n_probe_eff)
         state["atlas_index"] = index
-    # Bound the rows-by-centers and rows-by-k-by-k temporaries separately.
-    chunk = min(chunk_size, max(1, (1 << 28) // max(len(index.centers), d, k)))
-    # Returning coordinates alone does not construct the dense diagnostic
-    # matrix for supported rows. Avoid a device synchronization per small
-    # batch; the k-neighbor feature gather and pairwise mode distances are
-    # still bounded independently of the number of observations.
-    inner = min(chunk, max(1, (1 << 28) // max(d*k, 2*k*k, 1)))
+    # Bound rows-by-D feature storage AND rows-by-centers distance storage independently
+    chunk = min(chunk_size, max(64, (1 << 26) // max(len(index.centers), d, k, 1)))
+    inner = min(chunk, max(64, (1 << 26) // max(d * k, 2 * k * k, 1)))
     keys = ["Y"]
     if diagnostics:
         keys.extend(["novelty", "in_dist_support", "distortion_kl"])
         if compute_ift:
             keys.extend(["crowding_anisotropy", "jacobian_norm"])
-    from scipy import sparse as _sp
-    is_sp = _sp.issparse(x)
-    x_src = x.tocsr() if is_sp and not _sp.isspmatrix_csr(x) else x
+    is_sp = sparse.issparse(x)
+    x_src = x.tocsr() if is_sp and not sparse.isspmatrix_csr(x) else x
     n_rows = int(x_src.shape[0])
     out_dim = int(state["Y_ref"].shape[1])
     result = {key: np.empty((n_rows, out_dim) if key == "Y" else n_rows, dtype=np.float32)
               for key in keys}
     for start in range(0, n_rows, chunk):
-        from ._metrics import normalize_chunk_torch
         part_raw = x_src[start:start + chunk]
         part = np.ascontiguousarray(part_raw.toarray() if is_sp else part_raw)
         q = normalize_chunk_torch(torch.as_tensor(part, device=dev), metric, mean, model._x_scale)
@@ -104,15 +160,15 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
 
 
 @torch.no_grad()
-def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
-                          n_polish_epochs: int = 20, chunk_size: int = 262144,
+def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
+                          n_polish_epochs: int | None = None, chunk_size: int = 262144,
                           verbose: bool = False):
     """Fit a density-tempered atlas, project every row, then refine in local charts."""
     from ._charts import refine
 
     if atlas_size < 4:
         raise ValueError("atlas_size must be in >= 4")
-    if n_polish_epochs < 0 or chunk_size < 1:
+    if (n_polish_epochs is not None and n_polish_epochs < 0) or chunk_size < 1:
         raise ValueError("Expected nonnegative n_polish_epochs and positive chunk_size")
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
@@ -121,7 +177,7 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     times.append(time.perf_counter())
     # Fit a separate instance so a failed streaming pass cannot leave a
     # partially fitted estimator or references to a stale device cache.
-    atlas = copy.copy(model)._fit_reference(sample, atlas=True, population_size=len(X_np))
+    atlas = copy.copy(model)._fit_reference(sample, atlas=True)
     del sample
     times.append(time.perf_counter())
     # Project training rows onto the atlas with the exact same placement & novelty law as transform().
@@ -130,8 +186,11 @@ def fit_meridian_megascale(model, X_np: np.ndarray, atlas_size: int = 200_000,
     # Release its device mirror before allocating the stable-sort workspace.
     atlas._dev_cache = None
     times.append(time.perf_counter())
-    if n_polish_epochs:
-        y = refine(X_np, y, atlas._k_eff, n_polish_epochs, dev, atlas._x_mean, atlas._x_scale, metric=metric, w_iso=getattr(atlas, '_w_iso', 0.0))
+    if n_polish_epochs is None or n_polish_epochs > 0:
+        y = refine(
+            X_np, y, atlas._k_eff, n_polish_epochs, dev,
+            atlas._x_mean, atlas._x_scale, metric=metric, w_iso=None,
+        )
         # Synchronize the frozen atlas coordinates with the post-refinement local
         # chart frame so transform() queries inherit refined fine-scale geometry.
         atlas._Y_ref = torch.from_numpy(y[atlas_idx].copy())

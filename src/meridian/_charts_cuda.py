@@ -34,10 +34,13 @@ __device__ __forceinline__ float r_pow_m1(float r, float nu) {
 
 extern "C" __global__ __launch_bounds__(N) void chart_nu(
     float2* positions, const long long* indices, const float* weights,
-    const int k, const int steps, const float w_iso
+    const int* steps_arr, const float* w_iso_arr, const int k
 ) {
     __shared__ float2 initial[N], current[N], reverse[N];
     __shared__ float scratch[N];
+    const int steps = steps_arr[blockIdx.x];
+    if (steps <= 0) return;
+    const float w_iso = w_iso_arr[blockIdx.x];
     const int i = threadIdx.x;
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
@@ -162,10 +165,13 @@ __device__ __forceinline__ float r_pow_m1_3(float r, float nu) {
 
 extern "C" __global__ __launch_bounds__(N) void chart3d_nu(
     float3* positions, const long long* indices, const float* weights,
-    const int k, const int steps, const float w_iso
+    const int* steps_arr, const float* w_iso_arr, const int k
 ) {
     __shared__ float3 initial[N], current[N], reverse[N];
     __shared__ float scratch[N];
+    const int steps = steps_arr[blockIdx.x];
+    if (steps <= 0) return;
+    const float w_iso = w_iso_arr[blockIdx.x];
     const int i = threadIdx.x;
     const int row = blockIdx.x * N + i, first = row * k;
     const float frac = float(k) / N;
@@ -292,11 +298,14 @@ __device__ __forceinline__ float r_pow_m1_nd(float r, float nu) {
 extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
     float* positions, float* work_cur, float* work_rev,
     const long long* indices, const float* weights,
-    const int k, const int steps, const float w_iso
+    const int* steps_arr, const float* w_iso_arr, const int k
 ) {
     __shared__ float scratch[N];
     __shared__ float tile_a[TILE * D];
     __shared__ float tile_b[TILE * D];
+    const int steps = steps_arr[blockIdx.x];
+    if (steps <= 0) return;
+    const float w_iso = w_iso_arr[blockIdx.x];
     const int i = threadIdx.x;
     const int base_blk = blockIdx.x * N;
     const int row = base_blk + i;
@@ -465,35 +474,47 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
 """
 
 
-def optimize_cuda(z, idx, weights, steps, w_iso: float = 0.0):
+def _prep_chart_vectors(groups: int, dev: torch.device, steps, w_iso):
+    if isinstance(w_iso, torch.Tensor):
+        w_t = w_iso.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).contiguous()
+    else:
+        w_t = torch.full((groups,), max(0.0, min(1.0, float(w_iso))), device=dev, dtype=torch.float32)
+    if isinstance(steps, torch.Tensor):
+        s_t = steps.to(device=dev, dtype=torch.int32).contiguous()
+    else:
+        s_t = torch.full((groups,), int(steps), device=dev, dtype=torch.int32)
+    return s_t, w_t
+
+
+def optimize_cuda(z, idx, weights, steps, w_iso=0.0):
     if z.shape[1:] != (512, 2):
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
-    w_c = max(0.0, min(1.0, float(w_iso)))
-    return _launch_ex(_SOURCE, b"chart_nu", (z, idx, weights), (int(idx.shape[-1]), int(steps), w_c),
+    s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
+    return _launch_ex(_SOURCE, b"chart_nu", (z, idx, weights, s_t, w_t), (int(idx.shape[-1]),),
                       len(z), 512, fast_math=True)
 
 
-def optimize_cuda_3d(z, idx, weights, steps, w_iso: float = 0.0):
+def optimize_cuda_3d(z, idx, weights, steps, w_iso=0.0):
     if z.shape[1:] != (512, 3):
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
-    w_c = max(0.0, min(1.0, float(w_iso)))
-    return _launch_ex(_SOURCE_3D, b"chart3d_nu", (z, idx, weights), (int(idx.shape[-1]), int(steps), w_c),
+    s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
+    return _launch_ex(_SOURCE_3D, b"chart3d_nu", (z, idx, weights, s_t, w_t), (int(idx.shape[-1]),),
                       len(z), 512, fast_math=True)
 
 
-def optimize_cuda_nd(z, idx, weights, steps, w_iso: float = 0.0):
+def optimize_cuda_nd(z, idx, weights, steps, w_iso=0.0):
     d = int(z.shape[2])
     if not (4 <= d <= 32) or z.shape[1] != 512:
         return False
     assert idx.shape == weights.shape
     assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
-    w_c = max(0.0, min(1.0, float(w_iso)))
+    s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
     work_cur = torch.empty_like(z)
     work_rev = torch.empty_like(z)
     src = _SOURCE_ND_TEMPLATE.replace("__DIM__", str(d))
-    return _launch_ex(src, b"chart_nd_nu", (z, work_cur, work_rev, idx, weights),
-                      (int(idx.shape[-1]), int(steps), w_c), len(z), 512, fast_math=True)
+    return _launch_ex(src, b"chart_nd_nu", (z, work_cur, work_rev, idx, weights, s_t, w_t),
+                      (int(idx.shape[-1]),), len(z), 512, fast_math=True)

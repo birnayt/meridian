@@ -103,7 +103,7 @@ extern "C" __global__ void select_rows(const float* dots, const float* norms,
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= rows) return;
     const float* dot = dots + (long long)row * width;
-    const float* ref = refs + (row / height) * width;
+    const float* ref = refs + (long long)(row / height) * width;
     const float norm = norms[row];
     const int self = chart ? row % height : -1;
     Candidate queue[L];
@@ -126,8 +126,9 @@ extern "C" __global__ void select_rows(const float* dots, const float* norms,
         }
     }
     if (lane < k) {
-        values[row*k+lane] = unsort(out_key);
-        indices[row*k+lane] = out_col;
+        const long long out_pos = (long long)row * k + lane;
+        values[out_pos] = unsort(out_key);
+        indices[out_pos] = out_col;
     }
 }
 """

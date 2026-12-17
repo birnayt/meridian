@@ -33,18 +33,18 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
 
 _CSR_ATT_2D_SRC = r"""
 extern "C" __global__ void csr_att_2d(
-    const float* Y, const int* indptr, const int* indices, const float* weights,
+    const float* Y, const long long* indptr, const int* indices, const float* weights,
     float* out, const int N, const float scale, const float c_tail
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const float x0 = Y[2 * i];
     const float y0 = Y[2 * i + 1];
     float fx = 0.f, fy = 0.f;
-    const int start = indptr[i];
-    const int stop = indptr[i + 1];
-    for (int p = start; p < stop; ++p) {
-        const int j = indices[p];
+    const long long start = indptr[i];
+    const long long stop = indptr[i + 1];
+    for (long long p = start; p < stop; ++p) {
+        const long long j = indices[p];
         const float dx = x0 - Y[2 * j];
         const float dy = y0 - Y[2 * j + 1];
         const float inv = 1.f / (1.f + dx * dx + dy * dy);
@@ -59,19 +59,19 @@ extern "C" __global__ void csr_att_2d(
 
 _CSR_ATT_3D_SRC = r"""
 extern "C" __global__ void csr_att_3d(
-    const float* Y, const int* indptr, const int* indices, const float* weights,
+    const float* Y, const long long* indptr, const int* indices, const float* weights,
     float* out, const int N, const float scale, const float c_tail
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const float x0 = Y[3 * i];
     const float y0 = Y[3 * i + 1];
     const float z0 = Y[3 * i + 2];
     float fx = 0.f, fy = 0.f, fz = 0.f;
-    const int start = indptr[i];
-    const int stop = indptr[i + 1];
-    for (int p = start; p < stop; ++p) {
-        const int j = indices[p];
+    const long long start = indptr[i];
+    const long long stop = indptr[i + 1];
+    for (long long p = start; p < stop; ++p) {
+        const long long j = indices[p];
         const float dx = x0 - Y[3 * j];
         const float dy = y0 - Y[3 * j + 1];
         const float dz = z0 - Y[3 * j + 2];
@@ -89,11 +89,11 @@ extern "C" __global__ void csr_att_3d(
 
 _CSR_ATT_CAUCHY_P3M_3D_SRC = r"""
 extern "C" __global__ void csr_att_cauchy_p3m_3d(
-    const float* Y, const int* indptr, const int* indices, const float* weights,
+    const float* Y, const long long* indptr, const int* indices, const float* weights,
     const float* h_ptr, const float* rep_scale_ptr,
     float* att_out, float* rep_inout, const int N, const float att_scale, const float c_tail
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const float h = h_ptr[0];
     const float h2 = h * h;
@@ -103,10 +103,10 @@ extern "C" __global__ void csr_att_cauchy_p3m_3d(
     const float z0 = Y[3 * i + 2];
     float ax = 0.f, ay = 0.f, az = 0.f;
     float rx = 0.f, ry = 0.f, rz = 0.f;
-    const int start = indptr[i];
-    const int stop = indptr[i + 1];
-    for (int p = start; p < stop; ++p) {
-        const int j = indices[p];
+    const long long start = indptr[i];
+    const long long stop = indptr[i + 1];
+    for (long long p = start; p < stop; ++p) {
+        const long long j = indices[p];
         const float dx = x0 - Y[3 * j];
         const float dy = y0 - Y[3 * j + 1];
         const float dz = z0 - Y[3 * j + 2];
@@ -132,7 +132,7 @@ extern "C" __global__ void cic_scatter_2d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
     float* rho_pad, const int N, const int G, const int G2, const int has_mass
 ) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
     const float inv_h = inv_h_ptr[0];
     const float top = float(G) - 1.0001f;
@@ -161,7 +161,7 @@ extern "C" __global__ void cic_gather_2d(
     const float* Fx, const float* Fy, const float* scale_ptr,
     float* out, const int N, const int G, const int has_mass
 ) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
     const float inv_h = inv_h_ptr[0];
     const float h = 1.f / inv_h;
@@ -197,7 +197,7 @@ extern "C" __global__ void cic_scatter_3d(
     const float* Y, const float* origin, const float* inv_h_ptr, const float* mass,
     float* rho_pad, const int N, const int G, const int G2, const int has_mass
 ) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
     const float inv_h = inv_h_ptr[0];
     const float top = float(G) - 1.0001f;
@@ -232,7 +232,7 @@ extern "C" __global__ void cic_gather_3d(
     const float* Fx, const float* Fy, const float* Fz, const float* scale_ptr,
     float* out, const int N, const int G, const int has_mass
 ) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
     const float inv_h = inv_h_ptr[0];
     const float h = 1.f / inv_h;
@@ -312,9 +312,9 @@ extern "C" __global__ void lmc_grad_bal_2d(
     const float* Y, const float* Y_lm, const float* B_tgt,
     const float* sums3, float* out_pt, const int N, const int L
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const float inv_nl = 1.f / float(N * L);
+    const float inv_nl = 1.f / (float)((double)N * (double)L);
     const float mu_a = sums3[0] * inv_nl;
     const float sig_a = sqrtf(fmaxf(sums3[1] * inv_nl - mu_a * mu_a, 1e-12f));
     const float inv_sig = 1.f / sig_a;
@@ -381,9 +381,9 @@ extern "C" __global__ void lmc_grad_bal_3d(
     const float* Y, const float* Y_lm, const float* B_tgt,
     const float* sums3, float* out_pt, const int N, const int L
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const float inv_nl = 1.f / float(N * L);
+    const float inv_nl = 1.f / (float)((double)N * (double)L);
     const float mu_a = sums3[0] * inv_nl;
     const float sig_a = sqrtf(fmaxf(sums3[1] * inv_nl - mu_a * mu_a, 1e-12f));
     const float inv_sig = 1.f / sig_a;
@@ -426,91 +426,6 @@ extern "C" __global__ void jacobs_step(
 }
 """
 
-_VIRIAL_SRC = r"""
-extern "C" __global__ void virial_moments(
-    const float* Y, const long long* assign, const float* Z_smooth,
-    const float* att, const float* rep, float* out4,
-    const int N, const int D
-) {
-    __shared__ float s0[256], s1[256], s2[256], s3[256];
-    const int tid = threadIdx.x;
-    const int idx = blockIdx.x * blockDim.x + tid;
-    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
-    if (idx < N) {
-        const long long g = assign[idx];
-        const int off = idx * D;
-        const int goff = int(g) * D;
-        float r2 = 0.f, gl2 = 0.f, fd2 = 0.f, r_gl = 0.f, fd_gl = 0.f;
-        for (int c = 0; c < D; ++c) {
-            const float yr = Y[off + c] - Z_smooth[goff + c];
-            const float a = att[off + c];
-            const float b = rep[off + c];
-            const float gl = a + b;
-            const float fd = a - b;
-            r2 += yr * yr; gl2 += gl * gl; fd2 += fd * fd;
-            r_gl += yr * gl; fd_gl += fd * gl;
-        }
-        const float gl_n = sqrtf(gl2);
-        v0 = r_gl; v1 = sqrtf(r2) * gl_n; v2 = fd_gl; v3 = sqrtf(fd2) * gl_n;
-    }
-    s0[tid] = v0; s1[tid] = v1; s2[tid] = v2; s3[tid] = v3;
-    __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            s0[tid] += s0[tid + st]; s1[tid] += s1[tid + st];
-            s2[tid] += s2[tid + st]; s3[tid] += s3[tid + st];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        atomicAdd(&out4[0], s0[0]); atomicAdd(&out4[1], s1[0]);
-        atomicAdd(&out4[2], s2[0]); atomicAdd(&out4[3], s3[0]);
-    }
-}
-"""
-
-_ADAM_SRC = r"""
-extern "C" __global__ void fused_adam_nd(
-    float* Y, const float* att, const float* rep, const float* mac,
-    float* m1, float* v1, const float* lr_ptr, const float* cap_ptr,
-    const int N, const int D, const float mac_scale,
-    const float b1, const float b2, const float inv_c1, const float inv_c2, const float eps
-) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N) return;
-    const float lr = lr_ptr[0];
-    const float cap = cap_ptr[0];
-    const int off = idx * D;
-    float g[8], step[8];
-    float g2 = 0.f;
-    for (int c = 0; c < D; ++c) {
-        const float val = att[off + c] + rep[off + c] + mac_scale * mac[off + c];
-        g[c] = val;
-        g2 += val * val;
-    }
-    if (g2 > 2500.f) {
-        const float s = 50.f * rsqrtf(fmaxf(g2, 1e-12f));
-        for (int c = 0; c < D; ++c) g[c] *= s;
-    }
-    float s2 = 0.f;
-    for (int c = 0; c < D; ++c) {
-        const float mc = b1 * m1[off + c] + (1.f - b1) * g[c];
-        const float vc = b2 * v1[off + c] + (1.f - b2) * (g[c] * g[c]);
-        m1[off + c] = mc;
-        v1[off + c] = vc;
-        const float sv = lr * (mc * inv_c1) / (sqrtf(vc * inv_c2) + eps);
-        step[c] = sv;
-        s2 += sv * sv;
-    }
-    if (s2 > cap * cap) {
-        const float s = cap * rsqrtf(fmaxf(s2, 1e-12f));
-        for (int c = 0; c < D; ++c) step[c] *= s;
-    }
-    for (int c = 0; c < D; ++c) Y[off + c] -= step[c];
-}
-"""
-
-
 class CudaAttraction:
     """Zero-atomic CSR attraction on CUDA (2D & 3D + fused 3D Cauchy P3M)."""
     def __init__(self, N: int, src: torch.Tensor, dst: torch.Tensor, w: torch.Tensor):
@@ -520,8 +435,8 @@ class CudaAttraction:
         self.indices = dst[order].to(torch.int32).contiguous()
         self.weights = w[order].to(torch.float32).contiguous()
         counts = torch.bincount(src_s, minlength=N)
-        indptr = torch.zeros(N + 1, device=dev, dtype=torch.int32)
-        indptr[1:] = torch.cumsum(counts, dim=0).to(torch.int32)
+        indptr = torch.zeros(N + 1, device=dev, dtype=torch.int64)
+        indptr[1:] = torch.cumsum(counts, dim=0).to(torch.int64)
         self.indptr = indptr.contiguous()
         self.N = int(N)
 
@@ -610,19 +525,38 @@ def jacobs_step_cuda(Y, vel, gains, grad, lr: float, mom: float) -> bool:
                       (nd + 255) // 256, 256, fast_math=True)
 
 
-def virial_moments_cuda(Y, assign, Z_smooth, att, rep, out4):
-    N, D = Y.shape
-    out4.zero_()
-    return _launch_ex(_VIRIAL_SRC, b"virial_moments",
-                      (Y, assign, Z_smooth, att, rep, out4),
-                      (N, D), (N + 255) // 256, 256, fast_math=True)
+_BARY_SPREAD_SRC = r"""
+extern "C" __global__ void bary_spread_nd(
+    const float* Z, const long long* lm_idx, const float* B_vals,
+    float* out, const int N, const int K, const int D,
+    const float alpha_self, const float alpha_spread
+) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const long long* id_row = lm_idx + i * K;
+    const float* bw_row = B_vals + i * K;
+    float* oi = out + i * D;
+    for (int d = 0; d < D; ++d) {
+        float acc = 0.f;
+        for (int k = 0; k < K; ++k) {
+            acc += bw_row[k] * Z[id_row[k] * D + d];
+        }
+        oi[d] = alpha_self * oi[d] + alpha_spread * acc;
+    }
+}
+"""
 
 
-def fused_adam_cuda(Y, att, rep, mac, m1, v1, lr_t, cap_t, mac_scale, b1, b2, inv_c1, inv_c2, eps):
-    N, D = Y.shape
-    if D > 8:
-        return False
-    return _launch_ex(_ADAM_SRC, b"fused_adam_nd",
-                      (Y, att, rep, mac, m1, v1, lr_t, cap_t),
-                      (N, D, float(mac_scale), float(b1), float(b2), float(inv_c1), float(inv_c2), float(eps)),
-                      (N + 255) // 256, 256, fast_math=True)
+def bary_spread_cuda(
+    Z: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, out: torch.Tensor,
+    alpha_self: float = 0.0, alpha_spread: float = 1.0,
+) -> bool:
+    """Fused in-place out = alpha_self * out + alpha_spread * sum_k B[i, k] Z[lm_idx[i, k]]."""
+    N, D = out.shape
+    K = lm_idx.shape[1]
+    return _launch_ex(
+        _BARY_SPREAD_SRC, b"bary_spread_nd",
+        (Z.contiguous(), lm_idx.contiguous(), B_vals.contiguous(), out),
+        (int(N), int(K), int(D), float(alpha_self), float(alpha_spread)),
+        (N + 255) // 256, 256, fast_math=True,
+    )

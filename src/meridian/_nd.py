@@ -364,34 +364,6 @@ def fft_cauchy_repulsion_3d(
     return grad_rep, z_val
 
 
-def eval_frozen_repulsion_grid_3d(
-    y: torch.Tensor,
-    grid_state: dict,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Trilinear lookup of frozen 3D repulsive potential, gradient, and curvature
-    with smooth C^0 analytical Cauchy far-field decay outside the bounding box.
-    """
-    origin = grid_state["origin"].to(y.device)
-    h = float(grid_state["h"])
-    G = int(grid_state["G"])
-    Phi_f = grid_state["Phi_grid"].to(y.device).reshape(-1)
-    Fx_f = grid_state["Fx_grid"].to(y.device).reshape(-1)
-    Fy_f = grid_state["Fy_grid"].to(y.device).reshape(-1)
-    Fz_f = grid_state["Fz_grid"].to(y.device).reshape(-1)
-
-    with torch.no_grad():
-        idx, wts, d2_out = _trilinear_indices_weights(y, origin, 1.0 / h, G)
-        decay_phi = 1.0 / (1.0 + d2_out)
-        decay_grad = decay_phi * torch.sqrt(decay_phi)
-        phi = _trilinear_gather(Phi_f, idx, wts) * decay_phi
-        gx = _trilinear_gather(Fx_f, idx, wts) * decay_grad
-        gy = _trilinear_gather(Fy_f, idx, wts) * decay_grad
-        gz = _trilinear_gather(Fz_f, idx, wts) * decay_grad
-        grad_phi = -2.0 * torch.stack([gx, gy, gz], dim=1)
-        curv = torch.clamp(2.0 * phi, min=0.0)
-    return phi, grad_phi, curv
-
-
 # ---------------------------------------------------------------------------
 # 3. Dimension-Independent General d > 3 Cauchy Repulsion (Exact Sampled Cauchy)
 # ---------------------------------------------------------------------------
@@ -505,41 +477,3 @@ def fit_open_space_nd(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int) ->
             # Outermost shell always has clearance >= 2.5 * need_max > need, guaranteeing ok=True
             target[a:b] = torch.where(ok[:, None], cands[best], cands[clear.argmax()].expand(b - a, -1))
         return (target - center)[patch]
-
-
-def damped_newton_step_nd(
-    y: torch.Tensor,
-    nbr: torch.Tensor,
-    coherent: torch.Tensor,
-    grid_state: dict | None = None,
-    beta_rep: float = 0.0,
-) -> torch.Tensor:
-    """One batched d x d SPD damped Newton step on the local Cauchy attraction (+ optional 3D grid)."""
-    B, k, d = nbr.shape
-    dev = y.device
-    delta = y[:, None, :] - nbr                         # (B, k, d)
-    r2 = delta.square().sum(dim=2)                      # (B, k)
-    inv = 1.0 / (1.0 + r2)                              # (B, k)
-    w = 2.0 * coherent * inv                            # (B, k)
-    grad = (w[:, :, None] * delta).sum(dim=1)           # (B, d)
-
-    # Exact positive-definite damped Hessian:
-    # H = (sum w_j + 0.15) I_d - sum (w_j * inv_j * 0.5) * (delta_j delta_j^T)
-    # Since 0.5 * inv_j * ||delta_j||^2 = 0.5 * r^2/(1+r^2) < 0.5, every eigenvalue >= 0.5 sum w_j + 0.15 > 0.
-    diag_s = w.sum(dim=1) + 0.15                        # (B,)
-    u_coeff = (w * inv * 0.5).sqrt()                    # (B, k)
-    U = delta * u_coeff[:, :, None]                     # (B, k, d)
-    H = -torch.bmm(U.transpose(1, 2), U)                # (B, d, d)
-    eye = torch.eye(d, device=dev, dtype=y.dtype).unsqueeze(0)
-    H = H + diag_s[:, None, None] * eye
-
-    # Optional frozen 3D repulsive potential grid coupling (small stabilizing curvature)
-    if grid_state is not None and grid_state.get("dim") == 3 and beta_rep > 0.0:
-        z_part = max(float(grid_state.get("Z_part", 1.0)), 1e-6)
-        _, grad_phi, curv_phi = eval_frozen_repulsion_grid_3d(y, grid_state)
-        rep_scale = (2.0 * beta_rep) / z_part
-        grad = grad + rep_scale * grad_phi
-        H = H + (rep_scale * curv_phi)[:, None, None] * eye
-
-    step = torch.linalg.solve(H, grad.unsqueeze(-1)).squeeze(-1)
-    return y - 0.85 * step

@@ -302,9 +302,17 @@ def place_queries_with_diagnostics(
         y_placed = y
 
         if empty_q is not None and bool(empty_q.any()):
-            open_sites = dev_state["Y_ref"] + dev_state["shift_ref"]
-            y_mean = dev_state["Y_ref"].mean(dim=0, keepdim=True)
-            open_pt = open_sites[(open_sites - y_mean).square().sum(dim=1).argmax()]
+            y_ref = dev_state["Y_ref"]
+            y_mean = y_ref.mean(dim=0, keepdim=True)
+            sr = dev_state.get("shift_ref")
+            if sr is not None:
+                open_sites = y_ref + sr
+                open_pt = open_sites[(open_sites - y_mean).square().sum(dim=1).argmax()]
+            else:
+                patch = torch.zeros(len(y_ref), device=y_ref.device, dtype=torch.long)
+                sr_lazy = fit_open_space(y_ref, patch, 1)
+                open_sites = y_ref + sr_lazy
+                open_pt = open_sites[(open_sites - y_mean).square().sum(dim=1).argmax()]
             y_placed = torch.where(empty_q[:, None], open_pt[None, :].expand_as(y_placed), y_placed)
         result["Y"][sl] = y_placed
         if return_diagnostics:

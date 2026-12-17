@@ -30,8 +30,7 @@ from meridian import MERIDIAN  # noqa: E402
 VARIANTS = {
     "default": {},
     "no landmark coupling": {"gamma_macro": 0.0},
-    "no 1/r near-field repulsion": {"core": False},
-    "no density-weighted repulsion": {"alpha_dens": 0.0},
+    "with 1/r near-field core": {"core": True},
     "no intrinsic (geodesic) landmark distances": {"use_geodesic": False},
 }
 COLUMNS = ["trust15", "knn15_recall", "knn15_purity", "global_spearman", "centroid_spearman",

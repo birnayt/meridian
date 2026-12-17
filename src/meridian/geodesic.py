@@ -19,7 +19,7 @@ The continuous developability weight is simply:
 
     alpha = sqrt(max(0, 1 - (e_chart + e_edge + e_thick) / e_bend))
 
-with zero magic thresholds, zero edge-count vetoes, and zero retry ladders:
+with minimal structural connectivity guards (MIN_MUTUAL = 2, >= 6 patches, >= 4 neighbors) and zero retry ladders:
 whenever flattening into R^2 costs at least as much intrinsic distortion as the
 extrinsic bending it removes, alpha is exactly 0 and ambient distances are kept
 unchanged.
@@ -106,8 +106,8 @@ def compute_developable_macro_metric(
 ) -> tuple[torch.Tensor, float, dict]:
     """Single-pass continuous developable-isometry macro distance matrix.
 
-    Returns (D_macro, alpha_effective, diagnostics) with zero retry ladders,
-    zero edge-count vetoes, and zero arbitrary tolerance cutoffs.
+    Returns (D_macro, alpha_effective, diagnostics) with minimal structural connectivity
+    guards (MIN_MUTUAL = 2, >= 6 patches, >= 4 neighbors) and zero retry ladders.
     """
     dev = centroids.device
     dtype = centroids.dtype

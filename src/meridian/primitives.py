@@ -275,9 +275,10 @@ def calibrate_local_affinities(
     with torch.no_grad():
         rho = knn_dists[:, 0].clone()
         delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
-        lo = torch.full((N, 1), 1e-6, device=dev, dtype=torch.float32)
         if valid is None:
-            hi = torch.clamp(delta[:, -1:], min=1e-3) * 10.0
+            d_max = delta[:, -1:].clamp_min(1e-24)
+            lo = (d_max * 1e-12).clamp_min(1e-30)
+            hi = d_max * 10.0
             for _ in range(6):
                 val = torch.exp(-delta / hi).sum(dim=1, keepdim=True)
                 hi = torch.where(val < target, hi * 4.0, hi)
@@ -289,11 +290,12 @@ def calibrate_local_affinities(
                 hi = torch.where(val >= target, mid, hi)
 
             sigma = 0.5 * (lo + hi).squeeze(1)
-            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-8)), min=1e-6, max=1.0)
+            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-30)), min=1e-6, max=1.0)
         else:
             vf = valid.to(delta.dtype)
-            d_max = (delta * vf).max(dim=1, keepdim=True).values
-            hi = torch.clamp(d_max, min=1e-3) * 10.0
+            d_max = (delta * vf).max(dim=1, keepdim=True).values.clamp_min(1e-24)
+            lo = (d_max * 1e-12).clamp_min(1e-30)
+            hi = d_max * 10.0
             for _ in range(6):
                 val = (torch.exp(-delta / hi) * vf).sum(dim=1, keepdim=True)
                 hi = torch.where(val < target, hi * 4.0, hi)
@@ -305,7 +307,7 @@ def calibrate_local_affinities(
                 hi = torch.where(val >= target, mid, hi)
 
             sigma = 0.5 * (lo + hi).squeeze(1)
-            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-8)), min=1e-6, max=1.0)
+            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-30)), min=1e-6, max=1.0)
             p = torch.where(valid, p_raw, torch.zeros_like(p_raw))
     return rho, sigma, p
 

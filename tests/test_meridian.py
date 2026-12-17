@@ -633,3 +633,133 @@ def test_ood_cloud_no_1d_laser_ray_smear():
     # Also verify directly that the OOD cloud did not stretch across the map into a ray
     ood_span = float(np.linalg.norm(Y_ood - np.median(Y_ood, axis=0), axis=1).max())
     assert ood_span / max(w_map, 1e-6) < 0.35, f"OOD cloud smeared across map: {ood_span / w_map:.3f}"
+
+
+def test_sparse_csr_megascale_and_wide_streaming():
+    """v0.8.0 P0-1 regression: sparse CSR fits & transforms cleanly both <= and > atlas_size."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(101)
+    # 600 x 1000 sparse CSR (> atlas_size=120) — previously raised ValueError!
+    centers = rng.normal(0.0, 2.0, size=(5, 1000)).astype(np.float32)
+    centers[np.abs(centers) < 1.5] = 0.0
+    rows = []
+    for c in range(5):
+        blk = centers[c] + 0.3 * rng.normal(size=(120, 1000)).astype(np.float32)
+        blk[np.abs(blk) < 1.2] = 0.0
+        rows.append(sparse.csr_matrix(blk))
+    X_sp = sparse.vstack(rows).tocsr()
+
+    m = MERIDIAN(atlas_size=120, n_epochs=60, seed=42, device="cpu").fit(X_sp)
+    assert m.embedding_.shape == (600, 2) and np.isfinite(m.embedding_).all()
+    assert m._is_atlas is True and len(m._X_ref) == 120
+    Y_q = m.transform(X_sp[:40])
+    assert Y_q.shape == (40, 2) and np.isfinite(Y_q).all()
+
+    # Non-atlas sparse CSR fit + chunked sparse transform
+    m2 = MERIDIAN(atlas_size=1000, n_epochs=50, seed=42, device="cpu").fit(X_sp[:200])
+    assert m2.embedding_.shape == (200, 2) and np.isfinite(m2.embedding_).all()
+    Y_q2 = m2.transform(X_sp[200:260])
+    assert Y_q2.shape == (60, 2) and np.isfinite(Y_q2).all()
+
+
+def test_per_chart_local_w_iso_and_compiled_cpu_nd_charts():
+    """v0.8.0 P0-2 & P1-1 regression: per-chart local w_iso separates 2D vs 20D charts and CPU d=5 matches reference."""
+    from meridian._charts import _graph, _optimize
+    from meridian._cpu import optimize_cpu_charts
+
+    rng = np.random.default_rng(17)
+    # Chart 0: isometric 2D plane embedded in 20D; Chart 1: full 20D Gaussian cloud
+    c0 = np.zeros((128, 20), dtype=np.float32)
+    c0[:, :2] = rng.uniform(-1.0, 1.0, size=(128, 2)).astype(np.float32)
+    c1 = rng.normal(size=(128, 20)).astype(np.float32)
+    x = torch.from_numpy(np.stack([c0, c1], axis=0))
+    idx, wts, w_vec = _graph(x, 15, w_iso=None, out_dim=2, return_w_iso=True)
+    assert float(w_vec[0]) > 0.65, f"Expected 2D plane chart w_iso > 0.65, got {float(w_vec[0]):.3f}"
+    assert float(w_vec[1]) < 0.10, f"Expected 20D cloud chart w_iso < 0.10, got {float(w_vec[1]):.3f}"
+
+    # Compiled CPU d=5 chart kernel matches PyTorch reference closely
+    y5 = torch.randn((2, 64, 5), generator=torch.Generator().manual_seed(7))
+    x5 = torch.randn((2, 64, 12), generator=torch.Generator().manual_seed(8))
+    idx5, w5, wv5 = _graph(x5, 10, w_iso=None, out_dim=5, return_w_iso=True)
+    steps5 = torch.tensor([6, 10], dtype=torch.int32)
+    ref5 = _optimize(y5.clone(), idx5, w5, steps5, w_iso=wv5)
+    got5 = optimize_cpu_charts(y5.clone(), idx5, w5, steps5, w_iso=wv5)
+    torch.testing.assert_close(got5, ref5, atol=5e-3, rtol=5e-3)
+
+
+def test_precomputed_exact_unit_invariance():
+    """v0.8.0 P0-4 & P1-3 regression: precomputed graphs are invariant to arbitrary positive distance rescaling."""
+    from sklearn.neighbors import kneighbors_graph
+
+    rng = np.random.default_rng(31)
+    centers = rng.normal(0.0, 4.0, size=(5, 12))
+    X = np.vstack([c + 0.8 * rng.normal(size=(80, 12)) for c in centers]).astype(np.float32)
+    G = kneighbors_graph(X, n_neighbors=20, mode="distance", include_self=False).tocsr()
+    G_tiny = G.copy()
+    G_tiny.data = G_tiny.data * 1e-8
+    G_huge = G.copy()
+    G_huge.data = G_huge.data * 1e6
+
+    Y0 = MERIDIAN(metric="precomputed", n_epochs=80, seed=42, device="cpu").fit_transform(G)
+    Y_tiny = MERIDIAN(metric="precomputed", n_epochs=80, seed=42, device="cpu").fit_transform(G_tiny)
+    Y_huge = MERIDIAN(metric="precomputed", n_epochs=80, seed=42, device="cpu").fit_transform(G_huge)
+
+    i, j = rng.integers(0, len(X), 2000), rng.integers(0, len(X), 2000)
+    d0 = np.linalg.norm(Y0[i] - Y0[j], axis=1)
+    dt = np.linalg.norm(Y_tiny[i] - Y_tiny[j], axis=1)
+    dh = np.linalg.norm(Y_huge[i] - Y_huge[j], axis=1)
+    assert spearmanr(d0, dt).statistic > 0.9999
+    assert spearmanr(d0, dh).statistic > 0.9999
+
+
+def test_cuda_barycenter_kernels_match_reference():
+    """v0.8.0 regression: fused CUDA bary_spread_cuda matches PyTorch reference."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from meridian.meridian import _compute_barycenters
+    from meridian._opt_cuda import bary_spread_cuda
+
+    torch.manual_seed(11)
+    N, M, K = 4096, 96, 4
+    for D in (2, 3):
+        Y = torch.randn((N, D), device="cuda")
+        lm_idx = torch.randint(0, M, (N, K), device="cuda", dtype=torch.long)
+        B = torch.softmax(torch.randn((N, K), device="cuda"), dim=1)
+        mass = torch.zeros(M, device="cuda").scatter_add_(0, lm_idx.reshape(-1), B.reshape(-1))
+        Z_ref = _compute_barycenters(Y, lm_idx, B, mass)
+
+        out = Y.clone()
+        ref_out = 0.5 * Y + 0.5 * (B.unsqueeze(2) * Z_ref[lm_idx]).sum(dim=1)
+        assert bary_spread_cuda(Z_ref, lm_idx, B, out, alpha_self=0.5, alpha_spread=0.5)
+        torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-4)
+
+
+def test_smacof_scaffold_continuous_in_alpha_geo():
+    """v0.8.0 B3-1 regression: non-Euclidean scaffold blend is continuous as alpha_geo -> 0+ (zero cliff)."""
+    import meridian.meridian as mm
+
+    rng = np.random.default_rng(7)
+    centers = rng.normal(0.0, 6.0, size=(5, 20))
+    X = np.vstack([c + rng.normal(size=(120, 20)) for c in centers]).astype(np.float32)
+    Y0 = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
+
+    # Inject infinitesimal alpha_geo = 1e-9 with identical D_macro: embedding must stay within ~1e-3 (zero cliff!)
+    orig_geo = mm.compute_developable_macro_metric
+    def eps_geo(*a, **kw):
+        Dm, _, diag = orig_geo(*a, **kw)
+        diag = dict(diag)
+        diag["alpha_geo"] = 1e-9
+        diag["alpha_patch"] = torch.full((Dm.shape[0],), 1e-9, dtype=torch.float32)
+        return Dm, 1e-9, diag
+    mm.compute_developable_macro_metric = eps_geo
+    try:
+        Ye = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit_transform(X)
+    finally:
+        mm.compute_developable_macro_metric = orig_geo
+    # Pairwise distance correlation stays > 0.9995 (vs 0.974 under the old discontinuous switch)
+    i_p, j_p = rng.integers(0, len(X), 2000), rng.integers(0, len(X), 2000)
+    d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
+    de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)
+    sp = float(spearmanr(d0, de).statistic)
+    assert sp > 0.9995, f"Detected cliff at alpha_geo=1e-9: pairwise Spearman={sp:.6f}"

@@ -1174,25 +1174,32 @@ class Mesh3D:
 
 @njit(inline='always')
 def _r_pow_m1_cpu(r, nu):
+    one = np.float32(1.0)
     if nu <= np.float32(1.0001):
-        return np.float32(1.0)
+        return one
     if nu >= np.float32(1.9999):
         return r
-    return np.float32(max(float(r), 1e-12) ** (float(nu) - 1.0))
+    eps = np.float32(1e-12)
+    rc = r if r > eps else eps
+    return np.exp((nu - one) * np.log(rc))
 
 
 @njit(cache=True, parallel=True, fastmath=True)
-def _chart_cpu_2d(y, idx, wts, steps, w_iso):
-    """Exact Jacobi 2D local chart optimizer with continuous nu = 1 + w_iso kernel."""
+def _chart_cpu_2d(y, idx, wts, steps_arr, w_iso_arr):
+    """Compiled 2D local chart optimizer with per-chart local intrinsic dim nu_g = 1 + w_iso_arr[g]."""
     G, N, k = idx.shape
     frac = np.float32(k) / np.float32(N)
     log_k = np.float32(np.log(float(k)))
-    nu = np.float32(1.0 + w_iso)
-    t_floor = np.float32(0.35 * (1.0 - w_iso))
-    lr_base = np.float32(0.15 + 0.35 * w_iso)
-    att_mult = np.float32(1.0 - 0.5 * w_iso)
     one = np.float32(1.0)
     for g in prange(G):
+        steps = steps_arr[g]
+        if steps <= 0:
+            continue
+        w_iso = w_iso_arr[g]
+        nu = one + w_iso
+        t_floor = np.float32(0.35) * (one - w_iso)
+        lr_base = np.float32(0.15) + np.float32(0.35) * w_iso
+        att_mult = one - np.float32(0.5) * w_iso
         cx = cy = np.float32(0.0)
         for i in range(N):
             cx += y[g, i, 0]; cy += y[g, i, 1]
@@ -1206,7 +1213,7 @@ def _chart_cpu_2d(y, idx, wts, steps, w_iso):
         log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * frac), 1e-12)))
         count = one
         for t in range(6):
-            inv_h2 = np.float32(np.exp(-float(log_h2)))
+            inv_h2 = np.exp(-log_h2)
             msum = dsum = np.float32(0.0)
             for i in range(N):
                 xi = z0x[i]; yi = z0y[i]
@@ -1218,14 +1225,14 @@ def _chart_cpu_2d(y, idx, wts, steps, w_iso):
                         q = one / (one + r * rp)
                         msum += q; dsum += q * (one - q)
             count = max(msum / np.float32(N), np.float32(1e-6))
-            err = log_k - np.float32(np.log(float(count)))
+            err = log_k - np.log(count)
             if abs(err) < np.float32(0.02):
                 break
             if t < 5:
                 deriv = max(nu * (dsum / np.float32(N)) / count, np.float32(0.15))
                 log_h2 += min(max(err / deriv, np.float32(-2.5)), np.float32(2.5))
-        h2 = max(np.float32(np.exp(float(log_h2))), np.float32(1e-12))
-        h = np.float32(np.sqrt(float(h2)))
+        h2 = max(np.exp(log_h2), np.float32(1e-12))
+        h = np.sqrt(h2)
         inv_h = one / h
         tether = np.empty(N, dtype=np.float32)
         for i in range(N):
@@ -1284,7 +1291,7 @@ def _chart_cpu_2d(y, idx, wts, steps, w_iso):
                 rpx_b[i] = rpx; rpy_b[i] = rpy
                 edx_b[i] = edx; edy_b[i] = edy
             z_mean = max(qtot / np.float32(N), np.float32(1e-6))
-            rep_scale = np.float32(2.0 - w_iso) / (np.float32(1.0 - w_iso) * z_mean + np.float32(w_iso) * count)
+            rep_scale = (np.float32(2.0) - w_iso) / ((one - w_iso) * z_mean + w_iso * count)
             u_s = np.float32(t) / np.float32(steps)
             lr_s = lr_base * (one - u_s * u_s)
             for i in range(N):
@@ -1293,7 +1300,7 @@ def _chart_cpu_2d(y, idx, wts, steps, w_iso):
                 mx[i] = np.float32(0.8) * mx[i] + np.float32(0.2) * gx
                 my[i] = np.float32(0.8) * my[i] + np.float32(0.2) * gy
                 vv[i] = np.float32(0.95) * vv[i] + np.float32(0.05) * (gx * gx + gy * gy)
-                st = lr_s / (np.float32(np.sqrt(float(vv[i]))) + np.float32(1e-6))
+                st = lr_s / (np.sqrt(vv[i]) + np.float32(1e-6))
                 nx[i] = zx[i] - st * mx[i]
                 ny[i] = zy[i] - st * my[i]
             for i in range(N):
@@ -1304,17 +1311,21 @@ def _chart_cpu_2d(y, idx, wts, steps, w_iso):
 
 
 @njit(cache=True, parallel=True, fastmath=True)
-def _chart_cpu_3d(y, idx, wts, steps, w_iso):
-    """Exact Jacobi 3D local chart optimizer with continuous nu = 1 + w_iso kernel."""
+def _chart_cpu_3d(y, idx, wts, steps_arr, w_iso_arr):
+    """Compiled 3D local chart optimizer with per-chart local intrinsic dim nu_g = 1 + w_iso_arr[g]."""
     G, N, k = idx.shape
     frac = np.float32(k) / np.float32(N)
     log_k = np.float32(np.log(float(k)))
-    nu = np.float32(1.0 + w_iso)
-    t_floor = np.float32(0.35 * (1.0 - w_iso))
-    lr_base = np.float32(0.15 + 0.35 * w_iso)
-    att_mult = np.float32(1.0 - 0.5 * w_iso)
     one = np.float32(1.0)
     for g in prange(G):
+        steps = steps_arr[g]
+        if steps <= 0:
+            continue
+        w_iso = w_iso_arr[g]
+        nu = one + w_iso
+        t_floor = np.float32(0.35) * (one - w_iso)
+        lr_base = np.float32(0.15) + np.float32(0.35) * w_iso
+        att_mult = one - np.float32(0.5) * w_iso
         cx = cy = cz = np.float32(0.0)
         for i in range(N):
             cx += y[g, i, 0]; cy += y[g, i, 1]; cz += y[g, i, 2]
@@ -1327,7 +1338,7 @@ def _chart_cpu_3d(y, idx, wts, steps, w_iso):
         log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * (float(frac) ** (2.0 / 3.0))), 1e-12)))
         count = one
         for t in range(6):
-            inv_h2 = np.float32(np.exp(-float(log_h2)))
+            inv_h2 = np.exp(-log_h2)
             msum = dsum = np.float32(0.0)
             for i in range(N):
                 xi = z0x[i]; yi = z0y[i]; zi = z0z[i]
@@ -1339,14 +1350,14 @@ def _chart_cpu_3d(y, idx, wts, steps, w_iso):
                         q = one / (one + r * rp)
                         msum += q; dsum += q * (one - q)
             count = max(msum / np.float32(N), np.float32(1e-6))
-            err = log_k - np.float32(np.log(float(count)))
+            err = log_k - np.log(count)
             if abs(err) < np.float32(0.02):
                 break
             if t < 5:
                 deriv = max(nu * (dsum / np.float32(N)) / count, np.float32(0.15))
                 log_h2 += min(max(err / deriv, np.float32(-2.5)), np.float32(2.5))
-        h2 = max(np.float32(np.exp(float(log_h2))), np.float32(1e-12))
-        h = np.float32(np.sqrt(float(h2)))
+        h2 = max(np.exp(log_h2), np.float32(1e-12))
+        h = np.sqrt(h2)
         inv_h = one / h
         tether = np.empty(N, dtype=np.float32)
         for i in range(N):
@@ -1406,7 +1417,7 @@ def _chart_cpu_3d(y, idx, wts, steps, w_iso):
                 rpx_b[i] = rpx; rpy_b[i] = rpy; rpz_b[i] = rpz
                 edx_b[i] = edx; edy_b[i] = edy; edz_b[i] = edz
             z_mean = max(qtot / np.float32(N), np.float32(1e-6))
-            rep_scale = np.float32(2.0 - w_iso) / (np.float32(1.0 - w_iso) * z_mean + np.float32(w_iso) * count)
+            rep_scale = (np.float32(2.0) - w_iso) / ((one - w_iso) * z_mean + w_iso * count)
             u_s = np.float32(t) / np.float32(steps)
             lr_s = lr_base * (one - u_s * u_s)
             for i in range(N):
@@ -1417,7 +1428,7 @@ def _chart_cpu_3d(y, idx, wts, steps, w_iso):
                 my[i] = np.float32(0.8) * my[i] + np.float32(0.2) * gy
                 mz[i] = np.float32(0.8) * mz[i] + np.float32(0.2) * gz
                 vv[i] = np.float32(0.95) * vv[i] + np.float32(0.05) * (gx * gx + gy * gy + gz * gz)
-                st = lr_s / (np.float32(np.sqrt(float(vv[i]))) + np.float32(1e-6))
+                st = lr_s / (np.sqrt(vv[i]) + np.float32(1e-6))
                 nx[i] = zx[i] - st * mx[i]
                 ny[i] = zy[i] - st * my[i]
                 nz[i] = zz[i] - st * mz[i]
@@ -1429,12 +1440,169 @@ def _chart_cpu_3d(y, idx, wts, steps, w_iso):
             y[g, i, 2] = zz[i] * h + cz
 
 
-def optimize_cpu_charts(y, idx, weights, steps, w_iso: float = 0.0):
-    """Compiled Numba local chart refinement for 2D & 3D on CPU."""
+@njit(cache=True, parallel=True, fastmath=True)
+def _chart_cpu_nd(y, idx, wts, steps_arr, w_iso_arr):
+    """Compiled general d-D (d >= 4) local chart optimizer on CPU."""
+    G, N, D = y.shape
+    k = idx.shape[2]
+    frac = np.float32(k) / np.float32(N)
+    log_k = np.float32(np.log(float(k)))
+    one = np.float32(1.0)
+    for g in prange(G):
+        steps = steps_arr[g]
+        if steps <= 0:
+            continue
+        w_iso = w_iso_arr[g]
+        nu = one + w_iso
+        t_floor = np.float32(0.35) * (one - w_iso)
+        lr_base = np.float32(0.15) + np.float32(0.35) * w_iso
+        att_mult = one - np.float32(0.5) * w_iso
+        ctr = np.zeros(D, dtype=np.float32)
+        for i in range(N):
+            for d in range(D):
+                ctr[d] += y[g, i, d]
+        for d in range(D):
+            ctr[d] /= np.float32(N)
+        z0 = np.empty((N, D), dtype=np.float32)
+        r2m = np.float32(0.0)
+        for i in range(N):
+            for d in range(D):
+                a = y[g, i, d] - ctr[d]
+                z0[i, d] = a
+                r2m += a * a
+        log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * (float(frac) ** (2.0 / float(D)))), 1e-12)))
+        count = one
+        for t in range(6):
+            inv_h2 = np.exp(-log_h2)
+            msum = dsum = np.float32(0.0)
+            for i in range(N):
+                for j in range(N):
+                    if j != i:
+                        r2 = np.float32(0.0)
+                        for d in range(D):
+                            diff = z0[i, d] - z0[j, d]
+                            r2 += diff * diff
+                        r = r2 * inv_h2
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        msum += q; dsum += q * (one - q)
+            count = max(msum / np.float32(N), np.float32(1e-6))
+            err = log_k - np.log(count)
+            if abs(err) < np.float32(0.02):
+                break
+            if t < 5:
+                deriv = max(nu * (dsum / np.float32(N)) / count, np.float32(0.15))
+                log_h2 += min(max(err / deriv, np.float32(-2.5)), np.float32(2.5))
+        h2 = max(np.exp(log_h2), np.float32(1e-12))
+        h = np.sqrt(h2)
+        inv_h = one / h
+        tether = np.empty(N, dtype=np.float32)
+        for i in range(N):
+            ms = np.float32(0.0)
+            for j in range(k):
+                t_id = idx[g, i, j]
+                r2 = np.float32(0.0)
+                for d in range(D):
+                    diff = z0[i, d] - z0[t_id, d]
+                    r2 += diff * diff
+                r = r2 / h2
+                ms += one / (one + r * _r_pow_m1_cpu(r, nu))
+            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - one, np.float32(0.0))
+            tr = frac / (exc * exc + frac)
+            tether[i] = t_floor + (one - t_floor) * tr
+        for i in range(N):
+            for d in range(D):
+                z0[i, d] *= inv_h
+        z = z0.copy()
+        zn = np.empty((N, D), dtype=np.float32)
+        mom_m = np.zeros((N, D), dtype=np.float32)
+        vv = np.zeros(N, dtype=np.float32)
+        att_b = np.empty((N, D), dtype=np.float32)
+        rep_b = np.empty((N, D), dtype=np.float32)
+        ed_b = np.empty((N, D), dtype=np.float32)
+        inv_cnt = one / count
+        for t in range(steps):
+            for i in range(N):
+                for d in range(D):
+                    att_b[i, d] = np.float32(0.0)
+            for i in range(N):
+                for j in range(k):
+                    tg = idx[g, i, j]
+                    r = np.float32(0.0)
+                    for d in range(D):
+                        diff = z[i, d] - z[tg, d]
+                        r += diff * diff
+                    rp = _r_pow_m1_cpu(r, nu)
+                    w = att_mult * wts[g, i, j] * rp / (one + r * rp)
+                    for d in range(D):
+                        gv = w * (z[i, d] - z[tg, d])
+                        att_b[i, d] += gv
+                        att_b[tg, d] -= gv
+            qtot = np.float32(0.0)
+            for i in range(N):
+                for d in range(D):
+                    rep_b[i, d] = np.float32(0.0)
+                    ed_b[i, d] = np.float32(0.0)
+                for j in range(N):
+                    r = np.float32(0.0)
+                    s = np.float32(0.0)
+                    for d in range(D):
+                        df = z[i, d] - z[j, d]
+                        r += df * df
+                        ds = z[i, d] - z0[j, d]
+                        s += ds * ds
+                    if j != i:
+                        rp = _r_pow_m1_cpu(r, nu)
+                        q = one / (one + r * rp)
+                        qtot += q
+                        wr = rp * q * q
+                        for d in range(D):
+                            rep_b[i, d] += wr * (z[i, d] - z[j, d])
+                    we = np.float32(0.25) / (one + r)
+                    ue = np.float32(0.25) / (one + s)
+                    for d in range(D):
+                        ed_b[i, d] += we * (z[i, d] - z[j, d]) - ue * (z[i, d] - z0[j, d])
+            z_mean = max(qtot / np.float32(N), np.float32(1e-6))
+            rep_scale = (np.float32(2.0) - w_iso) / ((one - w_iso) * z_mean + w_iso * count)
+            u_s = np.float32(t) / np.float32(steps)
+            lr_s = lr_base * (one - u_s * u_s)
+            for i in range(N):
+                gn2 = np.float32(0.0)
+                for d in range(D):
+                    gv = att_b[i, d] - rep_scale * rep_b[i, d] - ed_b[i, d] * inv_cnt + tether[i] * (z[i, d] - z0[i, d])
+                    mom_m[i, d] = np.float32(0.8) * mom_m[i, d] + np.float32(0.2) * gv
+                    gn2 += gv * gv
+                vv[i] = np.float32(0.95) * vv[i] + np.float32(0.05) * gn2
+                st = lr_s / (np.sqrt(vv[i]) + np.float32(1e-6))
+                for d in range(D):
+                    zn[i, d] = z[i, d] - st * mom_m[i, d]
+            for i in range(N):
+                for d in range(D):
+                    z[i, d] = zn[i, d]
+        for i in range(N):
+            for d in range(D):
+                y[g, i, d] = z[i, d] * h + ctr[d]
+
+
+def optimize_cpu_charts(y, idx, weights, steps, w_iso=0.0):
+    """Compiled Numba local chart refinement for 2D, 3D, and general d-D on CPU."""
     arr = y.contiguous().numpy()
-    w_c = np.float32(max(0.0, min(1.0, float(w_iso))))
-    fn = _chart_cpu_2d if arr.shape[2] == 2 else _chart_cpu_3d
-    _compute(fn, arr, idx.numpy(), weights.numpy(), int(steps), w_c)
+    G = arr.shape[0]
+    if isinstance(w_iso, torch.Tensor):
+        w_arr = w_iso.detach().cpu().to(torch.float32).clamp(0.0, 1.0).contiguous().numpy()
+    elif isinstance(w_iso, np.ndarray):
+        w_arr = np.clip(w_iso.astype(np.float32, copy=False), 0.0, 1.0)
+    else:
+        w_arr = np.full(G, max(0.0, min(1.0, float(w_iso))), dtype=np.float32)
+    if isinstance(steps, torch.Tensor):
+        s_arr = steps.detach().cpu().to(torch.int32).contiguous().numpy()
+    elif isinstance(steps, np.ndarray):
+        s_arr = steps.astype(np.int32, copy=False)
+    else:
+        s_arr = np.full(G, int(steps), dtype=np.int32)
+    dim = arr.shape[2]
+    fn = _chart_cpu_2d if dim == 2 else (_chart_cpu_3d if dim == 3 else _chart_cpu_nd)
+    _compute(fn, arr, idx.numpy(), weights.numpy(), s_arr, w_arr)
     return torch.from_numpy(arr)
 
 

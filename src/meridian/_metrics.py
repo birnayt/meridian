@@ -17,63 +17,119 @@ def validate_metric(metric: str) -> str:
     return metric
 
 
-def _to_dense_float64(X) -> np.ndarray:
-    if sparse.issparse(X):
+def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
+    is_sp = sparse.issparse(X)
+    if is_sp:
+        if X.ndim != 2:
+            raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
         if not np.isfinite(X.data).all():
-            raise ValueError("Input sparse matrix contains NaN or Inf values.")
-        return X.toarray().astype(np.float64, copy=False)
+            raise ValueError(f"Input sparse matrix {name} contains NaN or Inf values.")
+        return int(X.shape[0]), int(X.shape[1]), True
     arr = np.asarray(X)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (N, D), got shape {arr.shape}")
-    arr64 = arr.astype(np.float64, copy=False)
-    if not np.isfinite(arr64).all():
-        raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-    return arr64
+    return int(arr.shape[0]), int(arr.shape[1]), False
+
+
+def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np.ndarray | None, float]:
+    """Stream exact float64 centering mean and RMS scale over dense or sparse CSR without full densification."""
+    metric = validate_metric(metric)
+    if metric == "precomputed":
+        raise ValueError("preprocess_fit_stats does not apply to metric='precomputed'")
+    N, D, is_sp = _validate_2d(X, "X")
+    if N == 0 or D == 0:
+        return (np.zeros(D, dtype=np.float64) if metric == "euclidean" else None), 1.0
+
+    if metric != "euclidean":
+        if not is_sp:
+            arr = np.asarray(X)
+            step = max(1, chunk_bytes // max(D * 8, 1))
+            for a in range(0, N, step):
+                if not np.isfinite(arr[a:a + step]).all():
+                    raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+        return None, 1.0
+
+    if is_sp:
+        X_csr = X.tocsr() if not sparse.isspmatrix_csr(X) else X
+        col_sum = np.asarray(X_csr.sum(axis=0), dtype=np.float64).ravel()
+        x_mean = col_sum / float(N)
+        # Exact variance via E[X^2] - E[X]^2 with chunked shifted accumulation for numerical safety
+        sq_sum = 0.0
+        step = max(256, chunk_bytes // max(D * 8, 1))
+        for a in range(0, N, step):
+            blk = X_csr[a:a + step].toarray().astype(np.float64, copy=False)
+            blk -= x_mean[None, :]
+            sq_sum += float(np.sum(blk * blk))
+        x_scale = math.sqrt(max(sq_sum / float(N * D), 0.0))
+        if not math.isfinite(x_scale) or x_scale == 0.0:
+            x_scale = 1.0
+        return x_mean, x_scale
+
+    arr = np.asarray(X)
+    step = max(256, chunk_bytes // max(D * 8, 1))
+    col_sum = np.zeros(D, dtype=np.float64)
+    for a in range(0, N, step):
+        blk = arr[a:a + step].astype(np.float64, copy=False)
+        if not np.isfinite(blk).all():
+            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+        col_sum += blk.sum(axis=0, dtype=np.float64)
+    x_mean = col_sum / float(N)
+    sq_sum = 0.0
+    for a in range(0, N, step):
+        blk = arr[a:a + step].astype(np.float64, copy=False) - x_mean[None, :]
+        sq_sum += float(np.sum(blk * blk))
+    x_scale = math.sqrt(max(sq_sum / float(N * D), 0.0))
+    if not math.isfinite(x_scale) or x_scale == 0.0:
+        x_scale = 1.0
+    return x_mean, x_scale
+
+
+def normalize_rows_float32(
+    X_slice,
+    metric: str,
+    x_mean: np.ndarray | None,
+    x_scale: float,
+) -> np.ndarray:
+    """Normalize one bounded dense or sparse slice in float64 precision into a float32 array."""
+    if sparse.issparse(X_slice):
+        if not np.isfinite(X_slice.data).all():
+            raise ValueError("Input sparse matrix contains NaN or Inf values.")
+        blk = X_slice.toarray().astype(np.float64, copy=False)
+    else:
+        blk = np.asarray(X_slice).astype(np.float64, copy=False)
+        if not np.isfinite(blk).all():
+            raise ValueError("Input contains NaN or Inf values; clean or impute before calling fit/transform().")
+    if metric == "euclidean":
+        s = x_scale if x_scale > 0.0 else 1.0
+        if x_mean is not None:
+            blk = blk - x_mean[None, :]
+        return (blk / s).astype(np.float32)
+    if metric == "correlation":
+        blk = blk - np.mean(blk, axis=1, keepdims=True, dtype=np.float64)
+    norms = np.linalg.norm(blk, axis=1, keepdims=True)
+    safe = np.where(norms > 0.0, norms, 1.0)
+    return (blk / safe).astype(np.float32)
 
 
 def preprocess_fit(X, metric: str) -> tuple[np.ndarray, np.ndarray | None, float]:
-    """Normalize feature matrix X according to metric in float64 before casting to float32.
+    """Normalize feature matrix X according to metric in bounded float64 chunks into one float32 array.
 
-    For 'cosine', rows are L2-normalized onto the unit sphere S^{D-1} so Euclidean
-    chordal distance ||u - v||_2 = sqrt(2 * (1 - cos(u, v))) is an exact Euclidean
-    metric preserving angular rank order, intrinsic dimension, and PSD Gram structure.
-    For 'correlation', each row is mean-centered before L2-normalization so chordal
-    distance equals sqrt(2 * (1 - corr(u, v))).
+    Peak transient memory is bounded by ~64 MB regardless of N * D, avoiding 3x float64 densification.
     """
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_fit does not apply to metric='precomputed'")
-
-    if sparse.issparse(X):
-        if X.ndim != 2:
-            raise ValueError(f"Expected 2D matrix (N, D), got shape {X.shape}")
-        if not np.isfinite(X.data).all():
-            raise ValueError("Input sparse matrix contains NaN or Inf values.")
-        X64 = X.toarray().astype(np.float64, copy=False)
-    else:
-        arr = np.asarray(X)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array (N, D), got shape {arr.shape}")
-        if not np.isfinite(arr).all():
-            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
-        X64 = arr.astype(np.float64, copy=False)
-
-    if metric == "euclidean":
-        x_mean = np.mean(X64, axis=0, dtype=np.float64)
-        X_c64 = X64 - x_mean[None, :]
-        x_scale = float(np.sqrt(np.mean(X_c64 * X_c64)))
-        if not np.isfinite(x_scale) or x_scale == 0.0:
-            x_scale = 1.0
-        return (X_c64 / x_scale).astype(np.float32), x_mean.astype(np.float64), x_scale
-
-    if metric == "correlation":
-        X64 = X64 - np.mean(X64, axis=1, keepdims=True, dtype=np.float64)
-
-    # Both cosine and correlation L2-normalize each row onto the unit sphere.
-    # Zero-norm (or constant for correlation) rows safely map to the origin without NaN.
-    norms = np.linalg.norm(X64, axis=1, keepdims=True)
-    safe = np.where(norms > 0.0, norms, 1.0)
-    return (X64 / safe).astype(np.float32), None, 1.0
+    N, D, is_sp = _validate_2d(X, "X")
+    x_mean, x_scale = preprocess_fit_stats(X, metric)
+    out = np.empty((N, D), dtype=np.float32)
+    if N == 0 or D == 0:
+        return out, x_mean, x_scale
+    src = (X.tocsr() if not sparse.isspmatrix_csr(X) else X) if is_sp else np.asarray(X)
+    step = max(256, (1 << 26) // max(D * 8, 1))
+    for a in range(0, N, step):
+        b = min(a + step, N)
+        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+    return out, x_mean, x_scale
 
 
 def preprocess_transform(
@@ -82,36 +138,20 @@ def preprocess_transform(
     x_mean: np.ndarray | None,
     x_scale: float,
 ) -> np.ndarray:
-    """Normalize query feature matrix X_new consistently with fit()."""
+    """Normalize query feature matrix X_new in bounded float64 chunks consistently with fit()."""
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_transform does not apply to metric='precomputed'")
-
-    if sparse.issparse(X_new):
-        if X_new.ndim != 2:
-            raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
-        if not np.isfinite(X_new.data).all():
-            raise ValueError("Input X_new contains NaN or Inf values.")
-        X64 = X_new.toarray().astype(np.float64, copy=False)
-    else:
-        arr = np.asarray(X_new)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array (M, D), got shape {arr.shape}")
-        if not np.isfinite(arr).all():
-            raise ValueError("Input X_new contains NaN or Inf values.")
-        X64 = arr.astype(np.float64, copy=False)
-
-    if metric == "euclidean":
-        scale = x_scale if x_scale > 0.0 else 1.0
-        if x_mean is not None:
-            return ((X64 - x_mean[None, :]) / scale).astype(np.float32)
-        return (X64 / scale).astype(np.float32)
-
-    if metric == "correlation":
-        X64 = X64 - np.mean(X64, axis=1, keepdims=True, dtype=np.float64)
-    norms = np.linalg.norm(X64, axis=1, keepdims=True)
-    safe = np.where(norms > 0.0, norms, 1.0)
-    return (X64 / safe).astype(np.float32)
+    M, D, is_sp = _validate_2d(X_new, "X_new")
+    out = np.empty((M, D), dtype=np.float32)
+    if M == 0 or D == 0:
+        return out
+    src = (X_new.tocsr() if not sparse.isspmatrix_csr(X_new) else X_new) if is_sp else np.asarray(X_new)
+    step = max(256, (1 << 26) // max(D * 8, 1))
+    for a in range(0, M, step):
+        b = min(a + step, M)
+        out[a:b] = normalize_rows_float32(src[a:b], metric, x_mean, x_scale)
+    return out
 
 
 def normalize_chunk_torch(
@@ -120,22 +160,33 @@ def normalize_chunk_torch(
     mean: torch.Tensor | None,
     scale: float,
 ) -> torch.Tensor:
-    """Device-side float64 chunk normalization for megascale streaming & chart refinement."""
-    q64 = chunk.double()
-    if not torch.isfinite(q64).all():
-        raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
-    if metric == "euclidean":
-        s = scale if scale > 0.0 else 1.0
-        q = ((q64 - mean) / s).float() if mean is not None else (q64 / s).float()
-    else:
-        if metric == "correlation":
-            q64 = q64 - q64.mean(dim=1, keepdim=True)
-        norms = q64.norm(dim=1, keepdim=True)
-        safe = torch.where(norms > 0.0, norms, torch.ones_like(norms))
-        q = (q64 / safe).float()
-    if not torch.isfinite(q).all():
-        raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
-    return q
+    """Device-side float64 chunk normalization bounded in transient VRAM for wide D."""
+    N, D = chunk.shape
+    if N == 0 or D == 0:
+        return chunk.float()
+    # Cap float64 temporary to ~64 MB even when D is 30,000+
+    max_rows = max(64, (1 << 23) // max(D, 1))
+    if N <= max_rows:
+        q64 = chunk.double()
+        if not torch.isfinite(q64).all():
+            raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
+        if metric == "euclidean":
+            s = scale if scale > 0.0 else 1.0
+            q = ((q64 - mean) / s).float() if mean is not None else (q64 / s).float()
+        else:
+            if metric == "correlation":
+                q64 = q64 - q64.mean(dim=1, keepdim=True)
+            norms = q64.norm(dim=1, keepdim=True)
+            safe = torch.where(norms > 0.0, norms, torch.ones_like(norms))
+            q = (q64 / safe).float()
+        if not torch.isfinite(q).all():
+            raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
+        return q
+    out = torch.empty((N, D), device=chunk.device, dtype=torch.float32)
+    for a in range(0, N, max_rows):
+        b = min(a + max_rows, N)
+        out[a:b] = normalize_chunk_torch(chunk[a:b], metric, mean, scale)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +213,7 @@ def _extract_csr_topk(
     """
     n = len(indptr) - 1
     out_idx = np.zeros((n, k), dtype=np.int64)
-    out_dist = np.zeros((n, k), dtype=np.float32)
+    out_dist = np.zeros((n, k), dtype=np.float64)
     out_valid = np.zeros((n, k), dtype=np.bool_)
 
     for i in range(n):
@@ -215,7 +266,7 @@ def _extract_csr_topk(
         for t in range(take):
             pos = order_v[t]
             out_idx[i, t] = cols[pos]
-            out_dist[i, t] = np.float32(vals[pos])
+            out_dist[i, t] = vals[pos]
             out_valid[i, t] = True
         if take < k:
             last_idx = out_idx[i, take - 1]
@@ -481,7 +532,18 @@ def parse_precomputed_fit(
             knn_idx_np = knn_idx_np[:, :k_eff]
             knn_dists_np = knn_dists_np[:, :k_eff]
             knn_valid_np = knn_valid_np[:, :k_eff]
-        G_sym = _build_sym_distance_csr(G)
+        # Unit-scale invariance: normalize all finite distances by median finite neighbor distance
+        fin_kn = knn_dists_np[knn_valid_np]
+        pos_kn = fin_kn[fin_kn > 0.0]
+        d_scale = float(np.median(pos_kn)) if len(pos_kn) > 0 else 1.0
+        if not math.isfinite(d_scale) or d_scale <= 0.0:
+            d_scale = 1.0
+        knn_dists_np = (knn_dists_np / d_scale).astype(np.float32)
+        G_scaled = sparse.csr_matrix(
+            (G.data.astype(np.float64, copy=False) / d_scale, G.indices, G.indptr),
+            shape=G.shape,
+        )
+        G_sym = _build_sym_distance_csr(G_scaled)
     else:
         D_arr = np.asarray(X, dtype=np.float64)
         if D_arr.ndim != 2 or D_arr.shape[0] != D_arr.shape[1]:
@@ -514,7 +576,13 @@ def parse_precomputed_fit(
             elif v_cnt == 0:
                 knn_idx_np[i, :] = i
                 knn_dists_np[i, :] = 0.0
-        knn_dists_np = knn_dists_np.astype(np.float32)
+        fin_kn = knn_dists_np[knn_valid_np]
+        pos_kn = fin_kn[fin_kn > 0.0]
+        d_scale = float(np.median(pos_kn)) if len(pos_kn) > 0 else 1.0
+        if not math.isfinite(d_scale) or d_scale <= 0.0:
+            d_scale = 1.0
+        knn_dists_np = (knn_dists_np / d_scale).astype(np.float32)
+        D_work = D_work / d_scale
 
     if n_macro is None:
         M_macro = min(384, max(48, int(round(1.5 * math.sqrt(N)))))
@@ -552,7 +620,8 @@ def parse_precomputed_fit(
         D_macro_np = np.full((M_macro, M_macro), np.inf, dtype=np.float32)
         best_d = np.full((N, k_soft), np.inf, dtype=np.float32)
         best_m = np.zeros((N, k_soft), dtype=np.int64)
-        chunk_m = 64
+        bytes_per_heap = 16 * max(4 * N, G_sym.nnz + N + 16)
+        chunk_m = max(1, min(64, int((1 << 30) // max(bytes_per_heap, 1))))
         indptr64 = G_sym.indptr.astype(np.int64, copy=False)
         indices64 = G_sym.indices.astype(np.int64, copy=False)
         data64 = G_sym.data.astype(np.float64, copy=False)
@@ -647,6 +716,7 @@ def parse_precomputed_fit(
         "lm_mass": torch.as_tensor(lm_mass_np, device=device, dtype=torch.float32),
         "D_macro": torch.as_tensor(D_macro_np, device=device, dtype=torch.float32),
         "landmarks": torch.as_tensor(landmarks, dtype=torch.long),
+        "d_scale": d_scale,
     }
 
 
@@ -655,6 +725,7 @@ def parse_precomputed_query(
     n_ref: int,
     k_eff: int,
     device: torch.device,
+    d_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Parse an (M, N_ref) sparse CSR or dense query-to-reference distance matrix."""
     if sparse.issparse(X_new):
@@ -680,6 +751,8 @@ def parse_precomputed_query(
             k_eff,
             False,
         )
+        s_inv = 1.0 / d_scale if (d_scale > 0.0 and math.isfinite(d_scale)) else 1.0
+        q_dists_np = (q_dists_np * s_inv).astype(np.float32)
         all_valid = bool(q_valid_np.all())
         return (
             torch.as_tensor(q_idx_np, device=device, dtype=torch.long),
@@ -718,6 +791,9 @@ def parse_precomputed_query(
         elif vc == 0:
             q_idx_np[i, :] = 0
             q_dists_np[i, :] = 0.0
+    s_inv = 1.0 / d_scale if (d_scale > 0.0 and math.isfinite(d_scale)) else 1.0
+    if s_inv != 1.0:
+        q_dists_np = q_dists_np * s_inv
     all_valid = bool(q_valid_np.all())
     return (
         torch.as_tensor(q_idx_np, device=device, dtype=torch.long),
