@@ -12,6 +12,13 @@ def get_device(device: str = "auto") -> torch.device:
     return torch.device(device)
 
 
+def far_norm_threshold(dtype: torch.dtype | np.dtype) -> float:
+    """Unified norm cutoff derived from finfo(dtype) where floating-point squares
+    or offset distances lose half their mantissa precision or overflow."""
+    fi = torch.finfo(dtype) if isinstance(dtype, torch.dtype) else np.finfo(dtype)
+    return float(min(1.0 / math.sqrt(float(fi.eps)), math.sqrt(float(fi.max))))
+
+
 # ---------------------------------------------------------------------------
 # 1. Density-Tempered IVF-Voronoi Hierarchy + Fast Exact IVF k-NN
 # ---------------------------------------------------------------------------
@@ -210,7 +217,7 @@ def ivf_knn(
     """k-NN search: exact blocked GEMM on CUDA (and on CPU when M <= n_probe),
     approximate inverted-list search (n_probe cells) on CPU when M > n_probe.
     """
-    N = X.shape[0]
+    N, D = X.shape
     dev = X.device
     query_mode = Q is not None
     Q_t = X if Q is None else Q
@@ -243,10 +250,44 @@ def ivf_knn(
         knn_idx = torch.empty((M_q, k_eff), device=dev, dtype=torch.long)
         knn_dists = torch.empty((M_q, k_eff), device=dev, dtype=torch.float32)
         bs = 4096 if dev.type == "cuda" else 1024
+        far_norm = far_norm_threshold(X.dtype) if query_mode else 0.0
+        far_sq = far_norm * far_norm
+        any_far = bool((~(q_norm <= far_sq)).any().item()) if query_mode else False
+        f_max = float(torch.finfo(knn_dists.dtype).max)
         for i in range(0, M_q, bs):
             j = min(i + bs, M_q)
             qb = Q_t[i:j]
-            d2 = torch.addmm(x_norm, qb, X.T, alpha=-2.0).add_(q_norm[i:j, None]).clamp_min_(0.0)
+            qnb = q_norm[i:j]
+            if any_far:
+                far_mask = ~(qnb <= far_sq)
+                if bool(far_mask.any().item()):
+                    near_ids = torch.nonzero(~far_mask, as_tuple=False).squeeze(1)
+                    if near_ids.numel() > 0:
+                        d2_n = torch.addmm(x_norm, qb[near_ids], X.T, alpha=-2.0).add_(qnb[near_ids, None]).clamp_min_(0.0)
+                        vals_n, idx_n = torch.topk(d2_n, k=k_eff, dim=1, largest=False)
+                        knn_idx[i + near_ids] = idx_n
+                        knn_dists[i + near_ids] = torch.sqrt(vals_n.clamp_min_(0.0))
+                        del d2_n, vals_n, idx_n
+                    far_ids = torch.nonzero(far_mask, as_tuple=False).squeeze(1)
+                    qf = qb[far_ids]
+                    # Scale-normalized ranking (||x||^2 - 2 q^T x) / s omits ||q||^2 and
+                    # updates scores in place so no second bs x N buffer is allocated.
+                    q_len = torch.linalg.vector_norm(qf.double(), dim=1).clamp_min(1.0)
+                    inv_s = (1.0 / q_len).to(X.dtype)
+                    qf_s = (qf.double() / q_len[:, None]).to(X.dtype)
+                    scores = torch.mm(qf_s, X.T)
+                    scores.mul_(-2.0)
+                    scores.addcmul_(inv_s[:, None], x_norm.unsqueeze(0))
+                    _, idx_f = torch.topk(scores, k=k_eff, dim=1, largest=False)
+                    knn_idx[i + far_ids] = idx_f
+                    del scores
+                    q_step = max(1, (1 << 22) // max(k_eff * D, 1))
+                    for a in range(0, len(far_ids), q_step):
+                        b = min(a + q_step, len(far_ids))
+                        diff = qf[a:b].double().unsqueeze(1) - X[idx_f[a:b]].double()
+                        knn_dists[i + far_ids[a:b]] = torch.linalg.vector_norm(diff, dim=-1).clamp_max(f_max).to(knn_dists.dtype)
+                    continue
+            d2 = torch.addmm(x_norm, qb, X.T, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
             if exclude_self and not query_mode:
                 rows = torch.arange(j - i, device=dev)
                 d2[rows, rows + i] = float("inf")
@@ -274,13 +315,20 @@ def calibrate_local_affinities(
         deg = valid.sum(dim=1, keepdim=True).clamp_min(2).float()
         target = torch.log2(deg) if target_perplexity is None else float(target_perplexity)
 
+    f_max = float(torch.finfo(knn_dists.dtype).max) if knn_dists.is_floating_point() else float("inf")
+    far_norm = far_norm_threshold(knn_dists.dtype) if knn_dists.is_floating_point() else float("inf")
     with torch.no_grad():
         rho = knn_dists[:, 0].clone()
         delta = torch.clamp(knn_dists - rho.unsqueeze(1), min=0.0)
         if valid is None:
             d_max = delta[:, -1:].clamp_min(1e-24)
-            lo = (d_max * 1e-12).clamp_min(1e-30)
-            hi = d_max * 10.0
+            # Only rescale rows exceeding the unified finfo-derived cutoff;
+            # ordinary fits and queries stay bit-identical to unscaled bisection.
+            scale_d = torch.where(d_max > far_norm, d_max, torch.ones_like(d_max))
+            delta.div_(scale_d)
+            d_max_s = d_max / scale_d
+            lo = (d_max_s * 1e-12).clamp_min(1e-30)
+            hi = d_max_s * 10.0
             for _ in range(6):
                 val = torch.exp(-delta / hi).sum(dim=1, keepdim=True)
                 hi = torch.where(val < target, hi * 4.0, hi)
@@ -291,13 +339,17 @@ def calibrate_local_affinities(
                 lo = torch.where(val < target, mid, lo)
                 hi = torch.where(val >= target, mid, hi)
 
-            sigma = 0.5 * (lo + hi).squeeze(1)
-            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-30)), min=1e-6, max=1.0)
+            sigma_s = 0.5 * (lo + hi)
+            p = torch.clamp(torch.exp(-delta / torch.clamp(sigma_s, min=1e-30)), min=1e-6, max=1.0)
+            sigma = (sigma_s * scale_d).squeeze(1).clamp_max(f_max)
         else:
             vf = valid.to(delta.dtype)
             d_max = (delta * vf).max(dim=1, keepdim=True).values.clamp_min(1e-24)
-            lo = (d_max * 1e-12).clamp_min(1e-30)
-            hi = d_max * 10.0
+            scale_d = torch.where(d_max > far_norm, d_max, torch.ones_like(d_max))
+            delta.div_(scale_d)
+            d_max_s = d_max / scale_d
+            lo = (d_max_s * 1e-12).clamp_min(1e-30)
+            hi = d_max_s * 10.0
             for _ in range(6):
                 val = (torch.exp(-delta / hi) * vf).sum(dim=1, keepdim=True)
                 hi = torch.where(val < target, hi * 4.0, hi)
@@ -308,9 +360,10 @@ def calibrate_local_affinities(
                 lo = torch.where(val < target, mid, lo)
                 hi = torch.where(val >= target, mid, hi)
 
-            sigma = 0.5 * (lo + hi).squeeze(1)
-            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma.unsqueeze(1), min=1e-30)), min=1e-6, max=1.0)
+            sigma_s = 0.5 * (lo + hi)
+            p_raw = torch.clamp(torch.exp(-delta / torch.clamp(sigma_s, min=1e-30)), min=1e-6, max=1.0)
             p = torch.where(valid, p_raw, torch.zeros_like(p_raw))
+            sigma = (sigma_s * scale_d).squeeze(1).clamp_max(f_max)
     return rho, sigma, p
 
 

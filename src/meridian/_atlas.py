@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 
 from ._cuda import squared_topk
+from .primitives import far_norm_threshold
 
 
 class AtlasIndex:
@@ -71,9 +72,66 @@ class AtlasIndex:
         norms = self.x2[idx].masked_fill_(rel >= self.available[cells, None], torch.inf)
         return idx, norms
 
+    def _call_far_float64(self, q_far, q_len_far, out_dtype):
+        """Overflow-safe float64 candidate search for far OOD queries."""
+        dev = q_far.device
+        k = self.k
+        f_max = float(torch.finfo(out_dtype).max)
+        q64 = q_far.double()
+        c64 = self.centers.double()
+        c_norms64 = (c64 * c64).sum(1)
+        cell = ((c_norms64.unsqueeze(0) - 2.0 * (q64 @ c64.T)) / q_len_far[:, None]).argmin(1)
+        out_idx = torch.empty((len(q_far), k), device=dev, dtype=torch.long)
+        out_dist = torch.empty((len(q_far), k), device=dev, dtype=out_dtype)
+        for c_id in torch.unique(cell).tolist():
+            rows = torch.nonzero(cell == c_id, as_tuple=False).squeeze(1)
+            c_t = torch.tensor([c_id], device=dev, dtype=torch.long)
+            avail = int(self.available[c_id].item())
+            assert avail >= k
+            w = int(self.width[c_id].item())
+            idx_c, _ = self._candidates(c_t, w)
+            cand_ids = idx_c[0, :avail]
+            n_cand = len(cand_ids)
+            ref64 = self.x.index_select(0, cand_ids).double()
+            ref_n64 = (ref64 * ref64).sum(1)
+            r_step = max(1, (1 << 20) // max(n_cand, k * q_far.shape[1], 1))
+            for a in range(0, len(rows), r_step):
+                rb = rows[a:a + r_step]
+                qf = q64[rb]
+                scores = (ref_n64.unsqueeze(0) - 2.0 * (qf @ ref64.T)) / q_len_far[rb, None]
+                _, sel = torch.topk(scores, k=k, dim=1, largest=False)
+                win = cand_ids[sel]
+                d64 = torch.linalg.vector_norm(qf.unsqueeze(1) - self.x[win].double(), dim=-1)
+                out_idx[rb] = win
+                out_dist[rb] = d64.clamp_max(f_max).to(out_dtype)
+        return out_idx, out_dist
+
     def __call__(self, q):
         dev = q.device
         k = self.k
+        if len(q) > 0:
+            far_thresh = far_norm_threshold(q.dtype)
+            far_bool = ~(torch.linalg.vector_norm(q, dim=1) <= far_thresh)
+            if bool(far_bool.any().item()):
+                near_ids = torch.nonzero(~far_bool, as_tuple=False).squeeze(1)
+                far_ids = torch.nonzero(far_bool, as_tuple=False).squeeze(1)
+                if near_ids.numel() > 0:
+                    idx_n, dist_n = self(q[near_ids])
+                    out_dtype = dist_n.dtype
+                else:
+                    idx_n = dist_n = None
+                    out_dtype = self.x2.dtype
+                out_all = torch.empty((len(q), k), device=dev, dtype=torch.long)
+                dist_all = torch.empty((len(q), k), device=dev, dtype=out_dtype)
+                if near_ids.numel() > 0:
+                    out_all[near_ids] = idx_n
+                    dist_all[near_ids] = dist_n
+                qf = q[far_ids]
+                q_len_far = torch.linalg.vector_norm(qf.double(), dim=1)
+                idx_f, dist_f = self._call_far_float64(qf, q_len_far, out_dtype)
+                out_all[far_ids] = idx_f
+                dist_all[far_ids] = dist_f
+                return out_all, dist_all
         # The additive query norm cancels for this ranking.
         cell = torch.addmm(self.norms, q, self.centers.T, alpha=-2).argmin(1)
         order = cell.argsort(stable=True)

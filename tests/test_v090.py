@@ -230,3 +230,167 @@ def test_v090_ood_n_newton_zero_and_alpha_tan_jacobian():
     r_far = m.transform_with_diagnostics(X[:10] + 1e4, n_newton=5, compute_ift=True)
     assert np.isfinite(r0["Y"]).all() and np.isfinite(r0["jacobian_norm"]).all()
     assert float(r_far["jacobian_norm"].mean()) < float(r0["jacobian_norm"].mean()) * 1e-2
+
+
+@pytest.mark.parametrize("mode,device", [
+    ("exact_gemm", "cpu"),
+    ("cpu_ivf", "cpu"),
+    ("megascale_atlas", "cpu"),
+    pytest.param("exact_gemm", "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+    pytest.param("megascale_atlas", "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+])
+def test_extreme_finite_ood_transform_stays_finite_and_preserves_direction(mode, device):
+    """Extreme finite float32 OOD queries must not lose directional ranking (>=1e8) or return NaN (>=1e20)."""
+    rng = np.random.default_rng(42)
+    centers = rng.normal(0.0, 5.0, size=(6, 16))
+    if mode == "exact_gemm":
+        n_per, atlas_size = 50, 2000
+    elif mode == "cpu_ivf":
+        n_per, atlas_size = 350, 5000
+    else:
+        n_per, atlas_size = 150, 250
+    X = np.vstack([c + 0.7 * rng.normal(size=(n_per, 16)) for c in centers]).astype(np.float32)
+    m = MERIDIAN(device=device, n_epochs=35, atlas_size=atlas_size, seed=42).fit(X)
+
+    # Point along the LAST cluster (index 5) so arbitrary fallback to row 0..14 lands in the wrong cluster
+    u = (centers[-1] / np.linalg.norm(centers[-1])).astype(np.float32)
+    scales = [1e2, 1e6, 1e10, 1e20, 1e30, 1e35]
+    Q_far = np.vstack([u * np.float32(s) for s in scales])
+    Q_mix = np.vstack([X[:8], Q_far])
+
+    r_normal = m.transform_with_diagnostics(X[:8], compute_ift=True)
+    r_mix = m.transform_with_diagnostics(Q_mix, compute_ift=True)
+    for key in ("Y", "novelty", "in_dist_support", "distortion_kl", "jacobian_norm", "crowding_anisotropy"):
+        assert np.isfinite(r_mix[key]).all(), f"{mode}: non-finite {key}"
+        np.testing.assert_allclose(r_mix[key][:8], r_normal[key], atol=1e-6, rtol=1e-6)
+
+    Y_far = r_mix["Y"][8:]
+    nov_far = r_mix["novelty"][8:]
+    cluster_means = np.vstack([m.embedding_[c * n_per:(c + 1) * n_per].mean(0) for c in range(6)])
+    # Directional ranking preserved across all scales: every far query lands on cluster 5 (never teleports to cluster 0)
+    for idx_s, sc in enumerate(scales):
+        nearest_c = int(np.argmin(np.linalg.norm(cluster_means - Y_far[idx_s], axis=1)))
+        assert nearest_c == 5, f"{mode}: scale={sc:.0e} landed in cluster {nearest_c}, expected 5"
+    # Asymptotic far-field placements 1e10..1e35 are mutually consistent
+    for idx_s in range(3, len(scales)):
+        assert float(np.linalg.norm(Y_far[idx_s] - Y_far[2])) < 1e-3
+    # Novelty strictly increases with OOD scale and support drops to 0
+    assert all(nov_far[i] < nov_far[i + 1] for i in range(len(scales) - 1)), nov_far
+    assert float(r_mix["in_dist_support"][8:].max()) < 0.01
+
+    # Opposing extreme finite queries (1e25, -1e25, 1e35) stay finite and distinct
+    Q_opp = np.vstack([u * np.float32(1e25), -u * np.float32(1e25), u * np.float32(1e35)])
+    r_opp = m.transform_with_diagnostics(Q_opp, compute_ift=True)
+    for key, val in r_opp.items():
+        assert np.isfinite(val).all(), f"{mode}: non-finite opp {key}"
+    assert float(np.linalg.norm(r_opp["Y"][0] - r_opp["Y"][1])) > 1e-2
+    assert float(r_opp["novelty"][2]) > float(r_opp["novelty"][0])
+
+    # Continuity across the unified finfo-derived near/far transition (0.99 vs 1.01 vs 0.97..0.99 slope)
+    from meridian.primitives import far_norm_threshold
+    dev = torch.device(device)
+    st = m._get_dev_state(dev)
+    x_ref = st["X_ref"].detach().cpu().numpy().astype(np.float64)
+    scale_x = float(m._x_scale)
+    far_t = far_norm_threshold(np.float32)
+    q_pre = (m._x_mean + (u.astype(np.float64) * (0.97 * far_t) * scale_x)).astype(np.float32)
+    q_lo = (m._x_mean + (u.astype(np.float64) * (0.99 * far_t) * scale_x)).astype(np.float32)
+    q_hi = (m._x_mean + (u.astype(np.float64) * (1.01 * far_t) * scale_x)).astype(np.float32)
+    r_straddle = m.transform_with_diagnostics(np.vstack([q_pre, q_lo, q_hi]), compute_ift=True)
+    assert float(np.linalg.norm(r_straddle["Y"][2] - r_straddle["Y"][1])) < 1e-2
+    base_dnov = max(abs(float(r_straddle["novelty"][1] - r_straddle["novelty"][0])), 1e-3)
+    cross_dnov = abs(float(r_straddle["novelty"][2] - r_straddle["novelty"][1]))
+    assert cross_dnov < 2.0 * base_dnov + 0.05
+
+    # Exact float64 distance accuracy on far queries vs brute-force reference distances
+    if mode in ("exact_gemm", "cpu_ivf"):
+        q_normed = ((Q_far.astype(np.float64) - m._x_mean[None, :]) / scale_x).astype(np.float32)
+        q_t = torch.from_numpy(q_normed).to(dev)
+        if mode == "exact_gemm":
+            from meridian.primitives import ivf_knn
+            idx_k, dist_k = ivf_knn(st["X_ref"], k=15, Q=q_t)
+            # All-far batch exercises the in-place addcmul_ path without near rows
+            idx_only, dist_only = ivf_knn(st["X_ref"], k=15, Q=q_t[-3:])
+            assert torch.equal(idx_only, idx_k[-3:])
+            assert torch.equal(dist_only, dist_k[-3:])
+        else:
+            from meridian._cpu import ivf_knn as cpu_ivf_knn
+            idx_k, dist_k = cpu_ivf_knn(
+                st["X_ref"], m._ivf_centroids, m._ivf_assign, q_t, 15, 32, False
+            )
+        bf_d = np.linalg.norm(q_normed[:, None, :].astype(np.float64) - x_ref[idx_k.cpu().numpy()], axis=-1)
+        np.testing.assert_allclose(dist_k.cpu().numpy(), np.minimum(bf_d, np.finfo(np.float32).max), rtol=1e-5, atol=1e-5)
+
+    # float64 query overflowing float32 normalized range raises ValueError consistently across all paths
+    Q_over = (u[None, :].astype(np.float64) * 1e40)
+    with pytest.raises(ValueError, match="NaN, Inf or values outside"):
+        m.transform(Q_over)
+
+
+def test_extreme_ood_k1_ift_and_calibrate_local_affinities_scale_invariance():
+    """k=1 IFT, near-duplicate Jacobian continuity, and calibrate_local_affinities stay finite across scales."""
+    from meridian.primitives import calibrate_local_affinities
+
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(30, 8)).astype(np.float32)
+    m = MERIDIAN(n_neighbors=1, device="cpu", n_epochs=20, seed=42).fit(X)
+    Q = np.vstack([X[:3], np.full((2, 8), 1e20, dtype=np.float32), np.full((2, 8), 1e35, dtype=np.float32)])
+    res = m.transform_with_diagnostics(Q, compute_ift=True)
+    for key, val in res.items():
+        assert np.isfinite(val).all(), f"k=1 non-finite {key}"
+
+    # Near-duplicate query at d=1e-9 preserves smooth product-clamp Jacobian continuity (no spike)
+    from meridian.ood import _local_sensitivity
+    x0 = torch.zeros((1, 4), dtype=torch.float32)
+    feats = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32)
+    delta = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]], dtype=torch.float32)
+    curv = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    sc = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    jn0, _ = _local_sensitivity(x0, feats, delta, curv, sc, torch.tensor([[0.0, 1.0]]))
+    x_tiny = torch.tensor([[1e-9, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    jn_tiny, _ = _local_sensitivity(x_tiny, feats, delta, curv, sc, torch.tensor([[1e-9, 1.0]]))
+    x_smaller = torch.tensor([[1e-11, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    jn_smaller, _ = _local_sensitivity(x_smaller, feats, delta, curv, sc, torch.tensor([[1e-11, 1.0]]))
+    # Exact product-clamp decays smoothly as O(d / 1e-8) -> 0 (no unit jump when scale * d < 1e-8)
+    assert abs(float(jn_tiny[0] - jn0[0])) < 0.01
+    assert abs(float(jn_smaller[0] - jn0[0])) < 1e-4
+
+    d_base = torch.tensor([[0.1, 0.2, 0.4, 0.8, 1.5], [1.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float32)
+    _, s_base, p_base = calibrate_local_affinities(d_base)
+    _, s_lo, p_lo = calibrate_local_affinities(d_base * 1e-12)
+    _, s_hi, p_hi = calibrate_local_affinities(d_base * 1e35)
+    assert torch.isfinite(s_lo).all() and torch.isfinite(s_hi).all()
+    assert float(s_base[1]) >= 1e-30  # preserves original 1e-30 lo floor on tied distances
+    torch.testing.assert_close(p_lo, p_base, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(p_hi, p_base, atol=1e-6, rtol=1e-5)
+
+    # Per-row fallback isolation: mixing an overflowing row never shifts an in-range row by even 1 ULP
+    from meridian.ood import score_ood
+    st_ood = m._get_dev_state(torch.device("cpu"))["ood_state"]
+    q_idx = torch.zeros((2, 2), dtype=torch.long)
+    d_near = torch.tensor([[0.5, 0.5]], dtype=torch.float32)
+    d_mix = torch.tensor([[0.5, 0.5], [3.0e38, 3.0e38]], dtype=torch.float32)
+    nov_n, sup_n = score_ood(q_idx[:1], d_near, st_ood)
+    nov_m, sup_m = score_ood(q_idx, d_mix, st_ood)
+    assert torch.isfinite(nov_m).all() and torch.isfinite(sup_m).all()
+    assert torch.equal(nov_m[:1], nov_n) and torch.equal(sup_m[:1], sup_n)
+
+    # Same per-row isolation in score_ood(valid=...) even when an invalid slot on the overflowing row is inf
+    v_mix = torch.tensor([[True, False], [True, False]])
+    d_near2 = torch.tensor([[0.5, 0.0]], dtype=torch.float32)
+    d_mix2 = torch.tensor([[0.5, 0.0], [3.0e38, float("inf")]], dtype=torch.float32)
+    nov_v_n, sup_v_n = score_ood(q_idx[:1], d_near2, st_ood, valid=v_mix[:1])
+    nov_v_m, sup_v_m = score_ood(q_idx, d_mix2, st_ood, valid=v_mix)
+    assert torch.isfinite(nov_v_m).all() and torch.isfinite(sup_v_m).all()
+    assert torch.equal(nov_v_m[:1], nov_v_n) and torch.equal(sup_v_m[:1], sup_v_n)
+
+    # Same per-row isolation in _local_sensitivity
+    x_mix = torch.tensor([[1e-9, 0.0, 0.0, 0.0], [1e35, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    feats_mix = feats.expand(2, -1, -1).contiguous()
+    delta_mix = delta.expand(2, -1, -1).contiguous()
+    curv_mix = curv.expand(2, -1).contiguous()
+    sc_mix = torch.tensor([[1.0, 1.0], [1e10, 1e10]], dtype=torch.float32)
+    d_sens = torch.tensor([[1e-9, 1.0], [1e35, 1e35]], dtype=torch.float32)
+    jn_m, an_m = _local_sensitivity(x_mix, feats_mix, delta_mix, curv_mix, sc_mix, d_sens)
+    assert torch.isfinite(jn_m).all() and torch.isfinite(an_m).all()
+    assert torch.equal(jn_m[:1], jn_tiny)

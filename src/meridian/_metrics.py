@@ -112,7 +112,11 @@ def normalize_rows_float32(
         s = x_scale if x_scale > 0.0 else 1.0
         if x_mean is not None:
             blk = blk - x_mean[None, :]
-        return (blk / s).astype(np.float32)
+        scaled = blk / s
+        f32_max = float(np.finfo(np.float32).max)
+        if scaled.size > 0 and not (float(np.abs(scaled).max()) <= f32_max):
+            raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
+        return scaled.astype(np.float32)
     if metric == "correlation":
         blk = blk - np.mean(blk, axis=1, keepdims=True, dtype=np.float64)
     norms = np.linalg.norm(blk, axis=1, keepdims=True)

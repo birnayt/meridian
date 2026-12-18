@@ -2,6 +2,8 @@
 from __future__ import annotations
 import torch
 
+from .primitives import far_norm_threshold
+
 
 
 def _robust_scale(v: torch.Tensor) -> tuple[float, float]:
@@ -69,8 +71,15 @@ def score_ood(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Continuous novelty and rank-based support in [0, 1]."""
     with torch.no_grad():
+        f_max = float(torch.finfo(q_dists.dtype).max)
         if valid is None:
-            d_q = q_dists.mean(dim=1).clamp_min(1e-12)
+            raw_dq = q_dists.mean(dim=1)
+            bad = ~torch.isfinite(raw_dq)
+            if bool(bad.any().item()):
+                bad_ids = torch.nonzero(bad, as_tuple=False).squeeze(1)
+                raw_dq = raw_dq.clone()
+                raw_dq[bad_ids] = q_dists[bad_ids].double().mean(dim=1).clamp_max(f_max).to(q_dists.dtype)
+            d_q = raw_dq.clamp_min(1e-12)
             scale = ood_dev_state["d_ref"][q_idx].mean(dim=1)
             k_pow: int | torch.Tensor = q_idx.shape[1]
         else:
@@ -79,12 +88,26 @@ def score_ood(
             has = cnt > 0
             med_ref = float(torch.median(ood_dev_state["d_ref"]).item())
             raw_dq = (q_dists * vf).sum(dim=1) / cnt.clamp_min(1.0)
+            bad = ~torch.isfinite(raw_dq)
+            if bool(bad.any().item()):
+                bad_ids = torch.nonzero(bad, as_tuple=False).squeeze(1)
+                vb = valid[bad_ids]
+                qd64 = torch.where(vb, q_dists[bad_ids].double(), 0.0)
+                raw_dq = raw_dq.clone()
+                raw_dq[bad_ids] = (qd64.sum(dim=1) / vb.double().sum(dim=1).clamp_min(1.0)).clamp_max(f_max).to(q_dists.dtype)
             d_q = torch.where(has, raw_dq, torch.full_like(raw_dq, med_ref)).clamp_min(1e-12)
             raw_sc = (ood_dev_state["d_ref"][q_idx] * vf).sum(dim=1) / cnt.clamp_min(1.0)
             scale = torch.where(has, raw_sc, torch.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
         st_s, st_i = ood_dev_state["st_s"], ood_dev_state["st_i"]
-        novelty = (torch.log(scale) - st_s[0]) / st_s[1] + (torch.log(d_q / scale) - st_i[0]) / st_i[1]
+        log_scale = torch.log(scale)
+        ratio = d_q / scale
+        log_iso = torch.where(
+            torch.isfinite(ratio) & (ratio > 0),
+            torch.log(ratio),
+            torch.log(d_q) - log_scale,
+        )
+        novelty = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
 
         # Chance a score larger than k independent reference scores
         # would be at least this surprising. Averaged over a continuous
@@ -156,9 +179,30 @@ def fit_open_space(Y_ref: torch.Tensor, patch: torch.Tensor, n_patch: int, grid:
 def _distortion(x, y, state, input_scale, map_scale):
     """Mass-weighted Bernoulli KL over all landmark correspondences."""
     def prob(a, b, scale):
+        if a.numel() == 0:
+            return torch.empty((len(a), len(b)), device=a.device, dtype=a.dtype)
+        s = max(float(scale), 1.e-6)
+        far_norm = far_norm_threshold(a.dtype)
+        far_sq = far_norm * far_norm
+        a_sq = a.square().sum(1)
+        far_rows = ~(a_sq <= far_sq)
+        if bool(far_rows.any().item()):
+            out = torch.empty((len(a), len(b)), device=a.device, dtype=a.dtype)
+            near_ids = torch.nonzero(~far_rows, as_tuple=False).squeeze(1)
+            far_ids = torch.nonzero(far_rows, as_tuple=False).squeeze(1)
+            if near_ids.numel() > 0:
+                an = a[near_ids]
+                d2_n = torch.addmm(b.square().sum(1), an, b.T, alpha=-2)
+                d2_n.add_(an.square().sum(1, keepdim=True)).clamp_min_(0)
+                out[near_ids] = (1.0 + d2_n / max(s * s, 1.e-12)).reciprocal_()
+            af64 = a[far_ids].double() / s
+            b64 = b.double() / s
+            d2_f = (af64.square().sum(1, keepdim=True) + b64.square().sum(1) - 2.0 * (af64 @ b64.T)).clamp_min_(0.0)
+            out[far_ids] = (1.0 + d2_f).reciprocal_().to(a.dtype)
+            return out
         d2 = torch.addmm(b.square().sum(1), a, b.T, alpha=-2)
-        d2.add_(a.square().sum(1, keepdim=True)).clamp_min_(0)
-        return (1.0 + d2 / max(scale * scale, 1.e-12)).reciprocal_()
+        d2.add_(a_sq.unsqueeze(1)).clamp_min_(0)
+        return (1.0 + d2 / max(s * s, 1.e-12)).reciprocal_()
 
     p = prob(x, state["mac_c"], input_scale)
     q = prob(y, state["Z_ref"], map_scale)
@@ -175,8 +219,27 @@ def _local_sensitivity(x, features, delta, curvature, scale, d):
     Treat neighbors, mode selection, widths and radial extrapolation as
     fixed. Never materialize a feature-by-feature matrix per query.
     """
-    w = curvature / (scale * d).clamp_min(1.e-8)
-    jac = torch.bmm((w[:, :, None] * delta).transpose(1, 2), x[:, None] - features)
+    prod = scale * d
+    far_norm = far_norm_threshold(x.dtype)
+    bad_rows = (~torch.isfinite(prod)).any(dim=1)
+    if x.numel() > 0:
+        bad_rows = bad_rows | (x.abs().amax(dim=1) > far_norm)
+    if bool(bad_rows.any().item()):
+        near_ids = torch.nonzero(~bad_rows, as_tuple=False).squeeze(1)
+        far_ids = torch.nonzero(bad_rows, as_tuple=False).squeeze(1)
+        jac = x.new_empty((len(x), delta.shape[2], x.shape[1]))
+        if near_ids.numel() > 0:
+            w_n = curvature[near_ids] / prod[near_ids].clamp_min(1.e-8)
+            jac[near_ids] = torch.bmm(
+                (w_n[:, :, None] * delta[near_ids]).transpose(1, 2),
+                x[near_ids, None] - features[near_ids],
+            )
+        denom64 = (scale[far_ids].double() * d[far_ids].double()).clamp_min(1.e-8)
+        unit_f = ((x[far_ids, None].double() - features[far_ids].double()) / denom64[:, :, None]).to(x.dtype)
+        jac[far_ids] = torch.bmm((curvature[far_ids, :, None] * delta[far_ids]).transpose(1, 2), unit_f)
+    else:
+        w = curvature / prod.clamp_min(1.e-8)
+        jac = torch.bmm((w[:, :, None] * delta).transpose(1, 2), x[:, None] - features)
     jac /= (curvature.sum(1) + 0.15)[:, None, None]
     if jac.shape[1] == 2:
         a, b = jac.unbind(1)
@@ -327,12 +390,54 @@ def place_queries_with_diagnostics(
             lam = (trK / float(k)).clamp_min(1.e-12)
             eye_k = torch.eye(k, device=dev, dtype=K.dtype).unsqueeze(0)
             A_mat = K + lam[:, None, None] * eye_k
-            rhs = torch.bmm(Xw, (x - x_bar).unsqueeze(-1))
-            coef = torch.linalg.solve(A_mat, rhs)
-            dy = torch.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
-            alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
-            ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
-            y_placed = torch.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
+            far_norm = far_norm_threshold(x.dtype)
+            far_mls = (near > far_norm) | (x.abs().amax(dim=1) > far_norm)
+            far_ids = None
+            if bool(far_mls.any().item()):
+                near_ids = torch.nonzero(~far_mls, as_tuple=False).squeeze(1)
+                far_ids = torch.nonzero(far_mls, as_tuple=False).squeeze(1)
+                y_placed = y.clone()
+                alpha_tan = y.new_empty(len(idx))
+                ok_mls = torch.zeros(len(idx), device=dev, dtype=torch.bool)
+                if near_ids.numel() > 0:
+                    rhs_n = torch.bmm(Xw[near_ids], (x[near_ids] - x_bar[near_ids]).unsqueeze(-1))
+                    coef_n = torch.linalg.solve(A_mat[near_ids], rhs_n)
+                    dy_n = torch.bmm(Yw[near_ids].transpose(1, 2), coef_n).squeeze(-1)
+                    at_n = 1.0 / (1.0 + near[near_ids].square() / trK[near_ids].clamp_min(1.e-12))
+                    ok_n = (trK[near_ids] > 1.e-12) & (g_sum[near_ids].squeeze(1) > 1.e-12)
+                    bad_n = ok_n & ~torch.isfinite(dy_n).all(dim=1)
+                    if bool(bad_n.any().item()):
+                        far_ids = torch.cat([far_ids, near_ids[bad_n]])
+                        keep_n = ~bad_n
+                        near_ids = near_ids[keep_n]
+                        dy_n, at_n, ok_n = dy_n[keep_n], at_n[keep_n], ok_n[keep_n]
+                    if near_ids.numel() > 0:
+                        alpha_tan[near_ids] = at_n
+                        ok_mls[near_ids] = ok_n
+                        y_placed[near_ids] = torch.where(ok_n[:, None], y[near_ids] + at_n[:, None] * dy_n, y[near_ids])
+            else:
+                rhs = torch.bmm(Xw, (x - x_bar).unsqueeze(-1))
+                coef = torch.linalg.solve(A_mat, rhs)
+                dy = torch.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
+                alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
+                ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
+                y_placed = torch.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
+                bad_post = ok_mls & ~torch.isfinite(dy).all(dim=1)
+                if bool(bad_post.any().item()):
+                    far_ids = torch.nonzero(bad_post, as_tuple=False).squeeze(1)
+            if far_ids is not None:
+                near_f = near[far_ids].double()
+                trK_f = trK[far_ids].double().clamp_min(1.e-12)
+                at64_f = 1.0 / (1.0 + (near_f * near_f) / trK_f)
+                # Attenuate (x - x_bar) before solving only for overflow-risk rows.
+                dx_att = (at64_f[:, None] * (x[far_ids].double() - x_bar[far_ids].double())).to(x.dtype)
+                rhs_f = torch.bmm(Xw[far_ids], dx_att.unsqueeze(-1))
+                coef_f = torch.linalg.solve(A_mat[far_ids], rhs_f)
+                dy_f = torch.bmm(Yw[far_ids].transpose(1, 2), coef_f).squeeze(-1)
+                ok_f = (trK[far_ids] > 1.e-12) & (g_sum[far_ids].squeeze(1) > 1.e-12) & torch.isfinite(dy_f).all(dim=1)
+                alpha_tan[far_ids] = at64_f.to(y.dtype)
+                ok_mls[far_ids] = ok_f
+                y_placed[far_ids] = torch.where(ok_f[:, None], y[far_ids] + dy_f, y[far_ids])
             if return_diagnostics and compute_ift:
                 # Exact local Jacobian Gram matrix J J^T = Yw^T A^{-1} K A^{-1} Yw (out_dim x out_dim)
                 # without ever materializing a D x D or D x out_dim matrix.

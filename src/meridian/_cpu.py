@@ -12,8 +12,10 @@ from numba import get_num_threads, njit, prange, set_num_threads
 from scipy.sparse import csr_matrix
 import torch
 
+from .primitives import far_norm_threshold
 
 _NUMBA_LOCK = threading.Lock()
+_F32_MAX = np.float64(np.finfo(np.float32).max)
 
 
 def _compute(kernel, *args):
@@ -133,10 +135,12 @@ def _sort_heap(ids, d2):
 
 
 @njit(cache=True, parallel=True, fastmath=_DISTANCE_FLAGS)
-def _scan_lists(x, order, offsets, q, probes, k, exclude_self):
+def _scan_lists(x, order, offsets, q, probes, k, exclude_self, far_thresh):
     """Search exact Euclidean distances inside the query's own IVF probes."""
     idx = np.zeros((len(q), k), dtype=np.int64)
     dist = np.full((len(q), k), np.inf, dtype=np.float32)
+    f32_max = _F32_MAX
+    dim = q.shape[1]
     for i in prange(len(q)):
         ids, d2 = idx[i], dist[i]
         available = 0
@@ -144,19 +148,60 @@ def _scan_lists(x, order, offsets, q, probes, k, exclude_self):
             available += offsets[c + 1] - offsets[c]
         # Sparse or empty cells (e.g., duplicates) must still return k neighbors.
         full = available < k + int(exclude_self)
-        for p in range(1 if full else probes.shape[1]):
-            c = probes[i, p]
-            start = 0 if full else offsets[c]
-            stop = len(x) if full else offsets[c + 1]
-            for j in range(start, stop):
-                if exclude_self and order[j] == i:
-                    continue
-                val = _squared_distance(q[i], x[j])
-                if val < d2[0]:
-                    d2[0] = val
-                    ids[0] = order[j]
-                    _sift_down(ids, d2, k)
-        _sort_heap(ids, d2)
+        is_far = False
+        q_norm64 = 0.0
+        if not exclude_self:
+            for d in range(dim):
+                qd = np.float64(q[i, d])
+                q_norm64 += qd * qd
+            q_norm64 = np.sqrt(q_norm64)
+            is_far = q_norm64 > far_thresh
+        if not is_far:
+            for p in range(1 if full else probes.shape[1]):
+                c = probes[i, p]
+                start = 0 if full else offsets[c]
+                stop = len(x) if full else offsets[c + 1]
+                for j in range(start, stop):
+                    if exclude_self and order[j] == i:
+                        continue
+                    val = _squared_distance(q[i], x[j])
+                    if val < d2[0]:
+                        d2[0] = val
+                        ids[0] = order[j]
+                        _sift_down(ids, d2, k)
+            _sort_heap(ids, d2)
+        else:
+            pos_ids = np.zeros(k, dtype=np.int64)
+            s64 = np.full(k, np.inf, dtype=np.float64)
+            for p in range(1 if full else probes.shape[1]):
+                c = probes[i, p]
+                start = 0 if full else offsets[c]
+                stop = len(x) if full else offsets[c + 1]
+                for j in range(start, stop):
+                    xn = 0.0
+                    dot = 0.0
+                    for d in range(dim):
+                        xd = np.float64(x[j, d])
+                        xn += xd * xd
+                        dot += np.float64(q[i, d]) * xd
+                    score = (xn - 2.0 * dot) / q_norm64
+                    if score < s64[0]:
+                        s64[0] = score
+                        pos_ids[0] = j
+                        _sift_down(pos_ids, s64, k)
+            for t in range(k - 1, 0, -1):
+                pos_ids[0], pos_ids[t] = pos_ids[t], pos_ids[0]
+                s64[0], s64[t] = s64[t], s64[0]
+                _sift_down(pos_ids, s64, t)
+            for t in range(k):
+                pos = pos_ids[t]
+                ids[t] = order[pos]
+                d2_64 = 0.0
+                for d in range(dim):
+                    dd = np.float64(q[i, d]) - np.float64(x[pos, d])
+                    d2_64 += dd * dd
+                d_64 = np.sqrt(d2_64)
+                d2[t] = np.float32(f32_max) if d_64 > f32_max else np.float32(d_64)
     return idx, dist
 
 
@@ -171,13 +216,33 @@ def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
     offsets = np.r_[0, np.cumsum(counts)]
     probes = torch.empty((len(q), n_probe), dtype=torch.long)
     norms = centers.square().sum(1)
+    far_thresh = 0.0 if exclude_self else far_norm_threshold(q.dtype)
     for start in range(0, len(q), 4096):
         sl = slice(start, start + 4096)
+        qb = q[sl]
+        if not exclude_self:
+            far_mask = ~(torch.linalg.vector_norm(qb, dim=1) <= far_thresh)
+            if bool(far_mask.any().item()):
+                near_ids = torch.nonzero(~far_mask, as_tuple=False).squeeze(1)
+                if near_ids.numel() > 0:
+                    d2_n = torch.addmm(norms, qb[near_ids], centers.T, alpha=-2)
+                    probes[start + near_ids] = d2_n.topk(n_probe, largest=False, sorted=False).indices
+                far_ids = torch.nonzero(far_mask, as_tuple=False).squeeze(1)
+                qf = qb[far_ids]
+                # Scale-normalized ranking omits ||q||^2 and stays finite for any finite float32 query.
+                q_len = torch.linalg.vector_norm(qf.double(), dim=1).clamp_min(1.0)
+                inv_s = (1.0 / q_len).to(qf.dtype)
+                qf_s = (qf.double() / q_len[:, None]).to(qf.dtype)
+                sf = torch.mm(qf_s, centers.T)
+                sf.mul_(-2.0)
+                sf.addcmul_(inv_s[:, None], norms.unsqueeze(0))
+                probes[start + far_ids] = sf.topk(n_probe, largest=False, sorted=False).indices
+                continue
         # The query norm is common to every center and cancels in the ranking.
-        d2 = torch.addmm(norms, q[sl], centers.T, alpha=-2)
+        d2 = torch.addmm(norms, qb, centers.T, alpha=-2)
         probes[sl] = d2.topk(n_probe, largest=False, sorted=False).indices
     idx, dist = _compute(_scan_lists, np.ascontiguousarray(x.numpy()[order]), order,
-                         offsets, np.ascontiguousarray(q.numpy()), probes.numpy(), k, exclude_self)
+                         offsets, np.ascontiguousarray(q.numpy()), probes.numpy(), k, exclude_self, far_thresh)
     if exclude_self and n_probe < len(centers):
         idx, dist = _compute(_refine, np.ascontiguousarray(x.numpy()), idx)
     return torch.from_numpy(idx), torch.from_numpy(dist)
