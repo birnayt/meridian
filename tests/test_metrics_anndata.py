@@ -303,3 +303,59 @@ def test_precomputed_empty_query_row_is_novel_and_open_space():
     assert out_dn["in_dist_support"][0] == 0.0
     np.testing.assert_allclose(out_dn["Y"][0], out_sp["Y"][1], atol=1e-5)
     np.testing.assert_allclose(out_dn["novelty"][0], out_sp["novelty"][1], atol=1e-5)
+
+
+def test_sparse_float32_preprocess_fit_stats_exact_float64_and_perm_invariant():
+    """Sparse float32 column sums must accumulate in float64 to match dense stats and row permutations."""
+    from meridian._metrics import normalize_rows_float32, preprocess_fit_stats
+
+    rng = np.random.default_rng(2026)
+    N, D = 30_000, 16
+    Xd = (1e5 + rng.normal(0.0, 0.01, size=(N, D))).astype(np.float32)
+    X_csr = sparse.csr_matrix(Xd)
+    X_csc = sparse.csc_matrix(Xd)
+    perm = rng.permutation(N)
+
+    mean_dense, scale_dense = preprocess_fit_stats(Xd, "euclidean")
+    mean_csr, scale_csr = preprocess_fit_stats(X_csr, "euclidean")
+    mean_csc, scale_csc = preprocess_fit_stats(X_csc, "euclidean")
+    mean_perm, scale_perm = preprocess_fit_stats(X_csr[perm], "euclidean")
+
+    np.testing.assert_allclose(mean_csr, mean_dense, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(mean_csc, mean_dense, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(mean_perm, mean_csr, rtol=0.0, atol=1e-10)
+    assert abs(scale_csr - scale_dense) / max(scale_dense, 1e-12) < 1e-9
+    assert abs(scale_csc - scale_dense) / max(scale_dense, 1e-12) < 1e-9
+    assert abs(scale_perm - scale_csr) / max(scale_csr, 1e-12) < 1e-9
+
+    # Normalized rows match between dense and sparse inputs
+    norm_dn = normalize_rows_float32(Xd[:500], "euclidean", mean_dense, scale_dense)
+    norm_sp = normalize_rows_float32(X_csr[:500], "euclidean", mean_csr, scale_csr)
+    np.testing.assert_allclose(norm_sp, norm_dn, rtol=1e-6, atol=1e-6)
+
+    # Chunked accumulation path (small chunk_bytes) and empty sparse matrix
+    mean_chunked, scale_chunked = preprocess_fit_stats(X_csr, "euclidean", chunk_bytes=4096)
+    np.testing.assert_allclose(mean_chunked, mean_dense, rtol=0.0, atol=1e-10)
+    assert abs(scale_chunked - scale_dense) / max(scale_dense, 1e-12) < 1e-9
+
+    mean_zero, scale_zero = preprocess_fit_stats(sparse.csr_matrix((20, 8), dtype=np.float32), "euclidean")
+    np.testing.assert_array_equal(mean_zero, np.zeros(8, dtype=np.float64))
+    assert scale_zero == 1.0
+
+    # Genuinely uncanonicalized CSR with duplicate (row, col) entries (bypassing COO auto-summing)
+    data = np.array([2.5, 1.5, 4.0, -3.0, 2.0], dtype=np.float32)
+    indices = np.array([1, 1, 0, 2, 1], dtype=np.int32)
+    indptr = np.array([0, 2, 3, 4, 5], dtype=np.int32)
+    X_dup = sparse.csr_matrix((data, indices, indptr), shape=(4, 3))
+    assert not X_dup.has_canonical_format
+    m_dup, s_dup = preprocess_fit_stats(X_dup, "euclidean")
+    m_dup_d, s_dup_d = preprocess_fit_stats(X_dup.toarray(), "euclidean")
+    np.testing.assert_allclose(m_dup, m_dup_d, rtol=0.0, atol=1e-12)
+    assert abs(s_dup - s_dup_d) < 1e-12
+
+    # End-to-end shifted float32 sparse CSR fit matches dense embedding
+    centers = rng.normal(0.0, 0.05, size=(4, 12))
+    Xc = np.vstack([1e5 + centers[c] + 0.005 * rng.normal(size=(1000, 12)) for c in range(4)]).astype(np.float32)
+    Y_dn = MERIDIAN(n_epochs=40, seed=42, device="cpu").fit_transform(Xc)
+    Y_sp = MERIDIAN(n_epochs=40, seed=42, device="cpu").fit_transform(sparse.csr_matrix(Xc))
+    assert _procrustes_r2(Y_dn, Y_sp) > 0.999

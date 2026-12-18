@@ -50,8 +50,17 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
         return None, 1.0
 
     if is_sp:
-        X_csr = X.tocsr() if not sparse.isspmatrix_csr(X) else X
-        col_sum = np.asarray(X_csr.sum(axis=0), dtype=np.float64).ravel()
+        X_csr = X if X.format == "csr" else X.tocsr()
+        col_sum = np.zeros(D, dtype=np.float64)
+        nnz = int(X_csr.nnz)
+        step_nnz = max(1, chunk_bytes // 16)
+        for p in range(0, nnz, step_nnz):
+            q = min(p + step_nnz, nnz)
+            col_sum += np.bincount(
+                X_csr.indices[p:q],
+                weights=np.asarray(X_csr.data[p:q], dtype=np.float64),
+                minlength=D,
+            )
         x_mean = col_sum / float(N)
         # Exact variance via E[X^2] - E[X]^2 with chunked shifted accumulation for numerical safety
         sq_sum = 0.0
